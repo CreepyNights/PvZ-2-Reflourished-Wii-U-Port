@@ -9,7 +9,7 @@ Guest memory stays little-endian; every access goes through the byte-swapping he
 in runtime/guest.h. Guest pointers are 64-bit values holding a 32-bit host address.
 An instruction the translator does not know is an error, never a silent guess.
 """
-import argparse, collections, os, re, sys, tempfile, zipfile
+import argparse, bisect, collections, io, os, re, sys, zipfile
 try:
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     from capstone import arm64_const as A
@@ -17,6 +17,7 @@ try:
 except ModuleNotFoundError as e:
     sys.exit(f"Falta el modulo de Python '{e.name}'. Instalalo con:\n"
              "  python -m pip install capstone pyelftools")
+from neon import Vec, FMINMAX, ROUND, TOINT
 
 OP_REG, OP_IMM, OP_MEM, OP_FP = A.ARM64_OP_REG, A.ARM64_OP_IMM, A.ARM64_OP_MEM, A.ARM64_OP_FP
 SFT = {A.ARM64_SFT_LSL: "lsl", A.ARM64_SFT_LSR: "lsr", A.ARM64_SFT_ASR: "asr", A.ARM64_SFT_ROR: "ror"}
@@ -28,17 +29,14 @@ INV = {"eq": "ne", "ne": "eq", "hs": "lo", "lo": "hs", "mi": "pl", "pl": "mi", "
        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge", "gt": "le", "le": "gt"}
 CMP = {"eq": "==", "ne": "!=", "hs": ">=", "lo": "<", "hi": ">", "ls": "<=", "ge": ">=", "lt": "<", "gt": ">", "le": "<="}
 LOADS = {"ldr": None, "ldur": None, "ldrb": "u8", "ldurb": "u8", "ldrh": "u16", "ldurh": "u16",
-         "ldrsb": "s8", "ldursb": "s8", "ldrsh": "s16", "ldursh": "s16", "ldrsw": "s32", "ldursw": "s32"}
-STORES = {"str": None, "stur": None, "strb": "u8", "sturb": "u8", "strh": "u16", "sturh": "u16"}
+         "ldrsb": "s8", "ldursb": "s8", "ldrsh": "s16", "ldursh": "s16", "ldrsw": "s32", "ldursw": "s32",
+         "ldar": None, "ldarb": "u8", "ldarh": "u16", "ldapr": None, "ldaprb": "u8", "ldaprh": "u16"}
+STORES = {"str": None, "stur": None, "strb": "u8", "sturb": "u8", "strh": "u16", "sturh": "u16",
+          "stlr": None, "stlrb": "u8", "stlrh": "u16"}
 NOPS = {"nop", "bti", "paciasp", "autiasp", "hint", "prfm", "prfum"}
 FP2 = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
-KNOWN = set(LOADS) | set(STORES) | NOPS | set(FP2) | set("""ldp stp ldpsw add adds sub subs neg negs cmp cmn
- and ands orr orn eor eon bic bics tst mvn mov movz movk movn lsl lsr asr ror ubfx sbfx ubfiz sbfiz bfi bfxil bfc
- sxtb sxth sxtw uxtb uxth mul mneg madd msub smull umull smnegl umnegl smaddl umaddl smsubl umsubl smulh umulh udiv sdiv
- csel csinc csinv csneg cset csetm cinc cinv cneg ccmp ccmn clz rev rev16 rbit extr adr adrp b bl blr br ret
- cbz cbnz tbz tbnz fmov fneg fabs fsqrt fcmp fcmpe fcsel fmadd fmsub fnmadd fnmsub fnmul scvtf ucvtf
- fcvtzs fcvtzu fcvt udf brk""".split())
-
+VECTOR_ONLY = {"fabd", "faddp", "addp", "cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmlt", "cmle", "cmtst", "shl", "ushr", "sshr",
+               "usra", "ssra", "ushl", "sshl", "fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle", "fmaxnmp", "fminnmp", "fmaxp", "fminp"}
 
 ARGS = {("x", n) for n in range(9)} | {("f", n) for n in range(8)}      # x8: hidden result pointer
 RESULTS = {("x", 0), ("x", 1)} | {("f", n) for n in range(4)}
@@ -48,23 +46,13 @@ class Unsupported(Exception):
     pass
 
 
-def known(mnem, ops):
-    """Can translate() handle this instruction? Used on text only, so it stays fast."""
-    if mnem.startswith("b."):
-        return True
-    if mnem == "movi":
-        return (ops[:1] == "d" and ops.endswith("#0000000000000000")) or (".2s" in ops and "msl" not in ops)
-    if mnem not in KNOWN:
-        return False
-    first = ops.lstrip("{ ")
-    return not (first[:1] == "v" or first[:1] == "q" or ".4s" in ops or ".2d" in ops or ".16b" in ops
-                or ".8b" in ops or ".2s" in ops or ".8h" in ops or ".4h" in ops)
-
-
 class Lib:
-    def __init__(self, path):
-        self.f = open(path, "rb")
-        self.elf = ELFFile(self.f)
+    def __init__(self, f, path=None):
+        path = path or f
+        if isinstance(f, str):
+            with open(f, "rb") as h:
+                f = io.BytesIO(h.read())
+        self.elf = ELFFile(f)
         if self.elf["e_machine"] != "EM_AARCH64" or not self.elf.little_endian:
             sys.exit(f"{path}: not a little-endian AArch64 library ({self.elf['e_machine']})")
         self.segs = [(s["p_vaddr"], s["p_filesz"], s["p_memsz"], s["p_flags"], s.data())
@@ -77,6 +65,56 @@ class Lib:
                 if s["st_info"]["type"] == "STT_FUNC" and s["st_shndx"] != "SHN_UNDEF" and s["st_size"]:
                     self.funcs.setdefault(s["st_value"], s["st_size"])
                     self.names.setdefault(s["st_value"], s.name)
+
+        self.named = len(self.funcs)
+        self.eh_functions()
+
+    def eh_functions(self):
+        """Exception tables list every C++ function's start and size, named or not."""
+        sec = self.elf.get_section_by_name(".eh_frame")
+        if not sec:
+            return
+        d, base, p, enc = sec.data(), sec["sh_addr"], 0, {}
+        u32 = lambda at: int.from_bytes(d[at:at + 4], "little")
+        size = {0: 8, 2: 2, 3: 4, 4: 8, 10: 2, 11: 4, 12: 8}
+        while p + 8 <= len(d) and u32(p):
+            n, body = u32(p), p + 4
+            if n == 0xffffffff:
+                return                                               # 64-bit records: not seen on Android
+            cie = u32(body)
+            if cie == 0:                                             # a CIE: how its functions' addresses are written
+                q = body + 5
+                z = d.index(0, q)
+                aug, q, e = d[q:z].decode("latin1"), z + 1, 0
+                for _ in range(3):                                   # code align, data align, return register
+                    while d[q] & 0x80:
+                        q += 1
+                    q += 1
+                if aug.startswith("z"):
+                    while d[q] & 0x80:
+                        q += 1
+                    q += 1
+                    for ch in aug[1:]:
+                        if ch == "R":
+                            e = d[q]; q += 1
+                        elif ch == "L":
+                            q += 1
+                        elif ch == "P":
+                            q += 1 + size.get(d[q] & 15, 8)
+                enc[p] = e
+            else:
+                e = enc.get(body - cie, 0)
+                k = size.get(e & 15)
+                if k:
+                    raw = d[body + 4:body + 4 + k]
+                    start = int.from_bytes(raw, "little", signed=bool(e & 8))
+                    if e & 0x70 == 0x10:
+                        start += base + body + 4
+                    length = int.from_bytes(d[body + 4 + k:body + 4 + 2 * k], "little")
+                    if start and length and length % 4 == 0:
+                        self.funcs.setdefault(start, length)
+                        self.names.setdefault(start, f"sub_{start:x}")
+            p = body + n
 
     def read(self, va, n):
         for v, fs, _, _, d in self.segs:
@@ -128,6 +166,10 @@ class Fn:
         if n[0] in "xw":
             self.used.add(int(n[1:]))
             return "g", int(n[1:]), 64 if n[0] == "x" else 32
+        if n[0] in "qbh":
+            self.fused.add(int(n[1:]))
+            self.fkind.setdefault(int(n[1:]), set()).add(128)
+            return "f", int(n[1:]), {"q": 128, "h": 16, "b": 8}[n[0]]
         if n[0] in "sd":
             w = 32 if n[0] == "s" else 64
             self.fused.add(int(n[1:]))
@@ -140,6 +182,8 @@ class Fn:
         if k == "z":
             return "0ull" if w == 64 else "0u"
         if k == "f":
+            if w not in (32, 64):
+                raise Unsupported(f"{i.mnemonic} {i.op_str}")
             return f"f{n}.s" if w == 32 else f"f{n}.d"
         return f"x{n}" if w == 64 else f"(uint32_t)x{n}"
 
@@ -149,7 +193,7 @@ class Fn:
             return f"(void)({e});"
         self.written.add(("f" if k == "f" else "x", n))
         if k == "f":
-            return f"f{n}.s = {e};" if w == 32 else f"f{n}.d = {e};"
+            return f"f{n}.s = {e};@Z{n}s@" if w == 32 else f"f{n}.d = {e};@Z{n}d@"
         return f"x{n} = {e};" if w == 64 else f"x{n} = (uint32_t)({e});"
 
     def width(self, i, k=0):
@@ -192,7 +236,13 @@ class Fn:
         return f"(uint32_t){base} + {m.disp & 0xffffffff:#x}u", "", ""
 
     def load(self, i, r, ty, addr):
-        k, _, w = self.reg(i, r)
+        k, n, w = self.reg(i, r)
+        if w == 128:
+            self.written.add(("f", n))
+            return f"f{n}.q[0] = ldu64({addr}); f{n}.q[1] = ldu64({addr} + 8);"
+        if k == "f" and w < 32:
+            self.written.add(("f", n))
+            return f"f{n}.raw = ldu{w}({addr}); f{n}.q[1] = 0;"
         if k == "f":
             return self.wr(i, r, f"ldf{w}({addr})")
         if ty is None:
@@ -203,7 +253,11 @@ class Fn:
         return self.wr(i, r, e)
 
     def store(self, i, r, ty, addr):
-        k, _, w = self.reg(i, r)
+        k, n, w = self.reg(i, r)
+        if w == 128:
+            return f"stu64({addr}, f{n}.q[0]); stu64({addr} + 8, f{n}.q[1]);"
+        if k == "f" and w < 32:
+            return f"stu{w}({addr}, (uint{w}_t)f{n}.raw);"
         if k == "f":
             return f"stf{w}({addr}, {self.rd(i, r)});"
         ty = ty or f"u{w}"
@@ -280,6 +334,28 @@ class Fn:
         if m in ("adr", "adrp"):
             return self.wr(i, o[0].reg, f"GUEST({o[1].imm:#x}u)")
 
+        if m in ("dmb", "dsb", "isb"):
+            return "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
+        if m == "clrex":
+            return "ex_a = 0;"
+        if m == "mrs":
+            if not i.op_str.endswith("tpidr_el0"):
+                raise Unsupported(f"{m} {i.op_str}")
+            return self.wr(i, o[0].reg, "c->tls")
+        x = re.fullmatch(r"(ld|st)(a|l)?xr(b|h)?", m)
+        if x:                                                        # exclusives: a compare-and-swap of the value read
+            st = x[1] == "st"
+            sz = {"b": 8, "h": 16, None: self.width(i, 1 if st else 0)}[x[3]]
+            a = f"(uint32_t){self.rd(i, o[-1].mem.base)}"
+            if not st:
+                return f"ex_a = {a}; ex_v = ldx{sz}(ex_a); {self.wr(i, o[0].reg, 'ex_v')}" + (" ACQUIRE;" if x[2] else "")
+            rel = "RELEASE; " if x[2] else ""
+            return f"{rel}{{ int ok_ = ex_a == {a} && stx{sz}(ex_a, ex_v, {self.rd(i, o[1].reg)}); ex_a = 0; {self.wr(i, o[0].reg, '!ok_')} }}"
+        if m in LOADS and m[2:4] in ("ar", "ap"):
+            return self.load(i, o[0].reg, LOADS[m], self.mem(i, 1)[0]) + " ACQUIRE;"
+        if m in STORES and m[2:4] == "lr":
+            return "RELEASE; " + self.store(i, o[0].reg, STORES[m], self.mem(i, 1)[0]) + " __atomic_thread_fence(__ATOMIC_SEQ_CST);"
+
         if m in LOADS:
             if o[1].type == OP_IMM:                                  # literal pool
                 return self.load(i, o[0].reg, LOADS[m], f"guest_base + {o[1].imm:#x}u")
@@ -290,22 +366,30 @@ class Fn:
         if m in STORES:
             a, pre, post = self.mem(i, 1)
             return f"{pre} {self.store(i, o[0].reg, STORES[m], a)} {post}"
-        if m in ("ldp", "ldpsw", "stp"):
+        if m in ("ldp", "ldpsw", "stp", "ldnp", "stnp"):
             a, pre, post = self.mem(i, 2)
             step = 4 if m == "ldpsw" else self.width(i) // 8
-            if m == "stp":
+            st = m[0] == "s"
+            if st:
                 body = self.store(i, o[0].reg, None, "p_") + " " + self.store(i, o[1].reg, None, f"p_ + {step}")
             else:
                 ty = "s32" if m == "ldpsw" else None
                 body = self.load(i, o[0].reg, ty, "p_") + " " + self.load(i, o[1].reg, ty, f"p_ + {step}")
-            return f"{{ {pre} uint32_t p_ = {a}; {post if m != 'stp' else ''} {body} {post if m == 'stp' else ''} }}"
+            return f"{{ {pre} uint32_t p_ = {a}; {'' if st else post} {body} {post if st else ''} }}"
 
         if m == "movi" and o[0].vas == A.ARM64_VAS_2S and o[1].shift.type in (0, A.ARM64_SFT_LSL):
             # compilers load a scalar float constant this way; both lanes get the value
             r, v = int(i.reg_name(o[0].reg)[1:]), o[1].imm << o[1].shift.value
             self.fused.add(r)
             self.written.add(("f", r))
-            return f"f{r}.raw = {v | v << 32:#x}ull;"
+            return f"f{r}.raw = {v | v << 32:#x}ull;@Z{r}d@"
+        if m == "movi" and not o[0].vas:
+            v = o[1].imm & (2**64 - 1)
+            return self.wr(i, o[0].reg, "0" if v == 0 else f"bits2f64({v:#x}ull)")
+        if any(x.type == OP_REG and (x.vas or i.reg_name(x.reg)[0] in "vbhq") for x in o) or m in VECTOR_ONLY or \
+                (m in ("add", "sub", "neg", "abs") and i.reg_name(o[0].reg)[0] == "d") or \
+                (m in ("scvtf", "ucvtf", "fcvtzs", "fcvtzu") and all(i.reg_name(x.reg)[0] in "sd" for x in o[:2])):
+            return Vec(self, i, Unsupported).run()
         fpdst = n and o[0].type == OP_REG and self.reg(i, o[0].reg)[0] == "f"
         w = self.width(i) if n and o[0].type == OP_REG else 64
         T, S = f"uint{w}_t", f"int{w}_t"
@@ -379,6 +463,8 @@ class Fn:
             return W(f"{m}({V(1)}, {V(2)})")
         if m in ("udiv", "sdiv"):
             return W(f"{m}{w}({V(1)}, {V(2)})")
+        if m == "cls":
+            return W(f"clz{w}({V(1)} ^ asr{w}({V(1)}, 1)) - 1")
         if m == "clz":
             return W(f"clz{w}({V(1)})")
         if m in ("rev", "rev16", "rbit"):
@@ -424,18 +510,28 @@ class Fn:
             if fpdst:
                 return W(f"bits2f{w}({R(1)})")
             return W(f"f2bits{w}({R(1)})")
-        if m == "movi" and fpdst and o[1].imm == 0:
-            return W("0")
         if m in ("scvtf", "ucvtf"):
-            k, _, sw = self.reg(i, o[1].reg)
-            if k == "f":
-                raise Unsupported(f"{m} {i.op_str}: integer held in an FP register")
+            sw = self.reg(i, o[1].reg)[2]
             ft = "float" if w == 32 else "double"
             scale = f" * ({ft}){2.0 ** -o[2].imm!r}" if n == 3 else ""       # fixed point: #fbits
             return W(f"({ft})({'' if m[0] == 's' else 'u'}int{sw}_t){R(1)}{scale}")
         if m in ("fcvtzs", "fcvtzu") and not fpdst:
             scale = f" * {2.0 ** o[2].imm!r}" if n == 3 else ""
             return W(f"{m}{w}((double){R(1)}{scale})")
+        if m in TOINT and not fpdst:
+            return W(f"fcvtz{m[-1]}{w}(__builtin_{TOINT[m]}((double){R(1)}))")
+        if m in ROUND:
+            return W(f"__builtin_{ROUND[m]}{sfx}({R(1)})")
+        if m in FMINMAX:
+            return W(f"{FMINMAX[m]}{sfx}({R(1)}, {R(2)})")
+        if m == "fccmp":
+            c = self.cond(i_cond(i))
+            f = self.setf("fcmp", w, R(0), R(1))
+            self.flag = None
+            return f"if ({c}) {{ {f} }} else nzcv = {o[2].imm};"
+        if m in ("adc", "sbc", "ngc"):
+            a, b = (V(1), V(2)) if m != "ngc" else ("0", V(1))
+            return W(f"{a} + {'' if m == 'adc' else '~'}{b} + (nzcv >> 1 & 1)")
         if m == "fcvt":
             return W(f"({'float' if w == 32 else 'double'}){R(1)}")
         raise Unsupported(f"{m} {i.op_str}")
@@ -492,18 +588,21 @@ class Fn:
     def put(self, regs):
         out = []
         for k, n in sorted(regs):
-            out.append(f"c->x[{n}] = x{n};" if k == "x" else f"c->f[{n}]{self.fview(n)[1]} = f{n};")
+            out.append(f"c->x[{n}] = x{n};" if k == "x" else f"c->f[{n}]{self.fview(n)[1]} = f{n}{self.fview(n)[2]};")
         return " ".join(out)
 
     def get(self, regs):
         out = []
         for k, n in sorted(regs):
-            out.append(f"x{n} = c->x[{n}];" if k == "x" else f"f{n} = c->f[{n}]{self.fview(n)[1]};")
+            out.append(f"x{n} = c->x[{n}];" if k == "x" else f"f{n}{self.fview(n)[2]} = c->f[{n}]{self.fview(n)[1]};")
         return " ".join(out)
 
     def fview(self, n):
-        """(C type, Ctx member): a plain float or double when the function uses only that view"""
-        return {(32,): ("float", ".s"), (64,): ("double", ".d")}.get(tuple(self.fkind.get(n, ())), ("freg", ""))
+        """(C type, Ctx member, local member): a plain float or double when the function uses only that view"""
+        kinds = self.fkind.get(n, set())
+        if len(kinds) == 1 and 128 not in kinds:
+            return ("float", ".s", "") if 32 in kinds else ("double", ".d", "")
+        return ("freg", "", "") if 128 in kinds or not kinds else ("freg", ".raw", ".raw")
 
     def emit(self):
         starts = {self.va}
@@ -535,15 +634,15 @@ class Fn:
             body.append("  " + t.replace("@GET@", self.get(used & RESULTS)))
         dec = ["uint32_t nzcv = 0, ga32 = 0, gb32 = 0; uint64_t ga64 = 0, gb64 = 0;",
                "float fa32 = 0, fb32 = 0; double fa64 = 0, fb64 = 0;",
+               "uint32_t ex_a = 0; uint64_t ex_v = 0; (void)ex_a; (void)ex_v;",
                "(void)nzcv; (void)ga32; (void)gb32; (void)ga64; (void)gb64; (void)fa32; (void)fb32; (void)fa64; (void)fb64;"]
         for k, n in sorted(used):
             given = (k, n) in ARGS | sp
             if k == "x":
                 dec.append(f"uint64_t x{n} = {f'c->x[{n}]' if given else '0'};")
             else:
-                ty, view = self.fview(n)
-                zero = "{0}" if ty == "freg" else "0"
-                dec.append(f"{ty} f{n} = {f'c->f[{n}]{view}' if given else zero};")
+                ty = self.fview(n)[0]
+                dec.append(f"{ty} f{n} = {f'c->f[{n}]' + {'float': '.s', 'double': '.d'}.get(ty, '') if given else '{0}' if ty == 'freg' else '0'};")
         if has_br:
             dec.append("uint32_t t_br;")
         out = [f"void fn_{self.va:x}(Ctx *c) {{ /* {self.lib.names.get(self.va, '')} */"]
@@ -556,7 +655,14 @@ class Fn:
         return "\n".join(out + ["}", ""])
 
     def views(self, t):
-        """fN.s / fN.d / fN.raw -> fN where the local is a plain float or double"""
+        """fN.s / fN.d / fN.raw -> fN where the local is a plain float or double. Where it is a whole
+        register, writing the low part clears the rest, as on ARM64 (@Z..@)."""
+        def clear(m):
+            n, kinds = m[1], self.fkind.get(int(m[1]), set())
+            if self.fview(int(n))[0] != "freg":
+                return ""
+            return (f" f{n}.hi_ = 0;" if m[2] == "s" else "") + (f" f{n}.q[1] = 0;" if 128 in kinds else "")
+        t = re.sub(r"@Z(\d+)([sd])@", clear, t)
         def sub(m):
             n = int(m[1])
             return f"f{n}" if self.fview(n)[0] != "freg" else m[0]
@@ -608,26 +714,51 @@ def translate(a):
     print(f"{len(fns)} functions, {sum(lib.funcs[v] for v, _ in fns)} bytes of ARM64 code -> {a.o}")
 
 
-def coverage(a):
-    lib = Lib(a.lib)
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    md.skipdata = True
-    tot, bad, why = 0, 0, collections.Counter()
+def coverage(a, lib=None):
+    lib = lib or Lib(a.lib)
+    fast, slow = Cs(CS_ARCH_ARM64, CS_MODE_ARM), Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    fast.skipdata = slow.detail = True
+    shapes, number = {}, re.compile(r"(?<=[ #\[{-])(0x[0-9a-f]+|\d+)|(?<=[ \[{][xwsdqbhv])\d+")
+
+    def ok(va, m, ops, word):
+        """Translate one example of every instruction shape, so this can not disagree with translate."""
+        key = m, number.sub("0", " " + ops)
+        if key not in shapes:
+            shapes[key] = False
+            for i in slow.disasm(word, va):
+                f = Fn.__new__(Fn)
+                f.lib, f.va, f.end, f.ins, f.flag = lib, va, va + 4, [i], None
+                f.used, f.fused, f.written, f.fkind, f.calls = set(), set(), set(), {}, set()
+                try:
+                    f.one(i)
+                    shapes[key] = True
+                except Unsupported:
+                    pass
+        return shapes[key]
+
+    tot, why, bad = 0, collections.Counter(), []
     for s in lib.code:
         data, step = s.data(), 4 << 20
         for off in range(0, len(data), step):
-            for _, _, m, ops in md.disasm_lite(data[off:off + step], s["sh_addr"] + off):
+            for va, _, m, ops in fast.disasm_lite(data[off:off + step], s["sh_addr"] + off):
                 tot += 1
-                if not known(m, ops):
-                    bad += 1
+                at = va - s["sh_addr"]
+                if not ok(va, m, ops, data[at:at + 4]):
+                    bad.append(va)
                     why[m] += 1
     text = sum(s["sh_size"] for s in lib.code)
+    whole, inside = 0, 0
+    for va, size in lib.funcs.items():
+        k = bisect.bisect_left(bad, va)
+        whole += k == len(bad) or bad[k] >= va + size
+        inside += size
     print(f"code            {text / 2**20:8.1f} MiB   ({tot} instructions)")
     print(f"memory image    {sum(m for _, _, m, _, _ in lib.segs) / 2**20:8.1f} MiB")
-    print(f"function names  {len(lib.funcs):8d}")
+    print(f"functions       {len(lib.funcs):8d}   ({lib.named} with a name), {100 * inside / max(text, 1):.1f} % of the code")
+    print(f"translatable    {whole:8d}   ({100 * whole / max(len(lib.funcs), 1):.2f} % of the functions)")
     dyn = lib.elf.get_section_by_name(".dynsym")
     print(f"imports         {sum(1 for x in dyn.iter_symbols() if x['st_shndx'] == 'SHN_UNDEF' and x.name) if dyn else 0:8d}")
-    print(f"known           {100 * (tot - bad) / max(tot, 1):8.2f} %")
+    print(f"known           {100 * (tot - len(bad)) / max(tot, 1):8.2f} %")
     for m, k in why.most_common(a.top):
         print(f"  missing {m:12} {k:9d}")
 
@@ -635,17 +766,13 @@ def coverage(a):
 def apk(a):
     if not os.path.isfile(a.apk):
         sys.exit(f"No existe el archivo: {a.apk}")
-    with zipfile.ZipFile(a.apk) as z, tempfile.TemporaryDirectory() as tmp:
+    with zipfile.ZipFile(a.apk) as z:
         libs = [i for i in z.infolist() if i.filename.startswith("lib/") and i.filename.endswith(".so")]
         print("ABIs:", ", ".join(sorted({i.filename.split("/")[1] for i in libs})) or "none")
-        for k, i in enumerate(sorted(libs, key=lambda i: -i.file_size)):
-            print(f"\n{i.filename}  {i.file_size / 2**20:.1f} MiB")
-            if i.filename.split("/")[1] != "arm64-v8a":
-                continue
-            a.lib = os.path.join(tmp, f"{k}.so")             # never the name inside the archive
-            with open(a.lib, "wb") as o:
-                o.write(z.read(i))
-            coverage(a)
+        for i in sorted(libs, key=lambda i: -i.file_size):
+            print(f"\n{i.filename}  {i.file_size / 2**20:.1f} MiB", flush=True)
+            if i.filename.split("/")[1] == "arm64-v8a":
+                coverage(a, Lib(io.BytesIO(z.read(i)), i.filename))
 
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

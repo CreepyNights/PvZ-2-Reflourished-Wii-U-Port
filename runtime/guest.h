@@ -4,14 +4,22 @@
 #include <stdint.h>
 #include <string.h>
 
-/* s is the low half of d, on either host. Writing s leaves the upper half alone, where ARM64
- * clears it: code that writes s and then reads d as a double is not handled. */
+/* A 128-bit register: q[0] is the low half, and s and d are its lowest lanes on either host.
+ * ARM64's lane i is at b[I8(i)], h[I16(i)], w[I32(i)], q[i]. */
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-typedef union { struct { uint32_t hi_; float s; }; double d; uint64_t raw; } freg;
+#define FREG_S struct { uint32_t hi_; float s; }
+#define I8(i) ((i) ^ 7)
+#define I16(i) ((i) ^ 3)
+#define I32(i) ((i) ^ 1)
 #else
-typedef union { float s; double d; uint64_t raw; } freg;
+#define FREG_S struct { float s; uint32_t hi_; }
+#define I8(i) (i)
+#define I16(i) (i)
+#define I32(i) (i)
 #endif
-typedef struct { uint64_t x[32]; freg f[32]; } Ctx;             /* x[31] is sp */
+typedef union { FREG_S; double d; uint64_t raw; uint64_t q[2]; uint32_t w[4]; uint16_t h[8]; uint8_t b[16];
+                float fs[4]; double fd[2]; } freg;
+typedef struct { uint64_t x[32]; freg f[32]; uint64_t tls; } Ctx;   /* x[31] is sp; tls is tpidr_el0 */
 typedef struct { uint32_t va; void (*fn)(Ctx *); const char *name; } GuestFn;
 typedef struct { uint32_t at, target; } GuestReloc;
 
@@ -139,6 +147,42 @@ static inline uint32_t fcvtzs32(double v) { return v != v ? 0 : v >= 2147483647.
 static inline uint32_t fcvtzu32(double v) { return !(v > 0) ? 0 : v >= 4294967295.0 ? 0xffffffffu : (uint32_t)v; }
 static inline uint64_t fcvtzs64(double v) { return v != v ? 0 : v >= 9223372036854775808.0 ? INT64_MAX : v <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (uint64_t)(int64_t)v; }
 static inline uint64_t fcvtzu64(double v) { return !(v > 0) ? 0 : v >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)v; }
+#define SNANf(v) (!(f2bits32(v) >> 22 & 1))                      /* a signalling NaN is never ignored */
+#define SNAN(v) (!(f2bits64(v) >> 51 & 1))
+#define MINMAX(sfx, T) \
+static inline T g_fmin##sfx(T a, T b) { return a != a ? a : b != b ? b : a == b ? (__builtin_signbit(a) ? a : b) : a < b ? a : b; } \
+static inline T g_fmax##sfx(T a, T b) { return a != a ? a : b != b ? b : a == b ? (__builtin_signbit(a) ? b : a) : a > b ? a : b; } \
+static inline T g_fminnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a : b) : b != b ? (SNAN##sfx(b) ? b : a) : g_fmin##sfx(a, b); } \
+static inline T g_fmaxnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a : b) : b != b ? (SNAN##sfx(b) ? b : a) : g_fmax##sfx(a, b); }
+MINMAX(, double) MINMAX(f, float)
+#define VSH(w) \
+static inline uint##w##_t g_ushl##w(uint##w##_t v, int n) { \
+    return n >= w || n <= -w ? 0 : n >= 0 ? (uint##w##_t)(v << n) : (uint##w##_t)(v >> -n); } \
+static inline uint##w##_t g_sshl##w(uint##w##_t v, int n) { \
+    return n >= w ? 0 : n >= 0 ? (uint##w##_t)(v << n) : (uint##w##_t)((int##w##_t)v >> (n <= -w ? w - 1 : -n)); }
+VSH(8) VSH(16) VSH(32) VSH(64)
+static inline int64_t g_sat(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Load/store-exclusive: the store is a compare-and-swap against the value the load read. A 32-bit CPU
+ * has no 64-bit swap, so those take a lock; plain 64-bit stores to the same address do not. */
+#define ACQUIRE __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define RELEASE __atomic_thread_fence(__ATOMIC_RELEASE)
+int guest_cas32(uint32_t *p, uint32_t want, uint32_t v);         /* host byte order */
+uint64_t ldx64(uint32_t a);
+int stx64(uint32_t a, uint64_t want, uint64_t v);
+static inline uint32_t ldx32(uint32_t a) { return ldu32(a); }
+static inline uint32_t ldx16(uint32_t a) { return ldu16(a); }
+static inline uint32_t ldx8(uint32_t a)  { return ldu8(a); }
+static inline int stx32(uint32_t a, uint64_t want, uint32_t v) { return guest_cas32(PTR(uint32_t, a), LE32((uint32_t)want), LE32(v)); }
+static inline int stx_part(uint32_t a, uint32_t want, uint32_t v, uint32_t mask) {
+    unsigned sh = (a & 3) * 8;                                   /* the word as the guest sees it */
+    uint32_t old = ldu32(a & ~3u);
+    if ((old >> sh & mask) != want) return 0;
+    return guest_cas32(PTR(uint32_t, a & ~3u), LE32(old), LE32((old & ~(mask << sh)) | (v & mask) << sh));
+}
+static inline int stx16(uint32_t a, uint64_t want, uint64_t v) { return stx_part(a, (uint32_t)want, (uint32_t)v, 0xffff); }
+static inline int stx8(uint32_t a, uint64_t want, uint64_t v)  { return stx_part(a, (uint32_t)want, (uint32_t)v, 0xff); }
+
 float g_sqrtf(float v);
 double g_sqrt(double v);
 

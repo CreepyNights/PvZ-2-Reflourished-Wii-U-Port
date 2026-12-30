@@ -3,7 +3,7 @@
 Recompilador estático de librerías Android ARM64 a Wii U, pensado como base para ejecutar en la
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
-**Estado: prueba de concepto.** Traduce funciones ARM64 sencillas y produce una app de prueba de
+**Estado: prueba de concepto.** Traduce funciones ARM64, con vectores y atómicos, y produce una app de prueba de
 rendimiento. Todavía no carga ningún juego.
 
 ## Por qué hace falta
@@ -19,7 +19,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
     make wiiu                                  # build/a64bench.wuhb (necesita Docker)
 
-`make test` necesita clang, lld, qemu-user y gcc-powerpc-linux-gnu.
+Las pruebas necesitan clang, lld, qemu-user y gcc-powerpc-linux-gnu.
 
 En la consola (Aroma): copia `a64bench.wuhb` a `sd:/wiiu/apps/`, ábrelo y espera a "done". El
 resultado queda también en `a64bench.txt`, en la raíz de la SD.
@@ -28,8 +28,11 @@ resultado queda también en `a64bench.txt`, en la raíz de la SD.
 
 - Los seis kernels dan el mismo resultado que el código nativo en PowerPC big-endian emulado.
 - `python3 bench/fuzz.py 100` compara programas aleatorios con bucles y llamadas.
+- `python3 bench/insn.py` compara 1200 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Crecimiento medido: 3,7 veces (3248 -> 12048 bytes) en los kernels.
+- El APK de Reflourished 1.5.0 solo trae ARM64: 22,4 MiB de código en `libPVZ2`, 3,9 en `libRFLib` y
+  0,6 en `libc++_shared`. Con el crecimiento medido serían unos 100 MiB.
 - En Cemu 2.6 coincidieron los cinco kernels de la primera versión (sin `k_calls`). Sus tiempos dependen del PC, no de la consola.
 
 En una Wii U real (921 MiB libres en un solo bloque), con los seis resultados correctos:
@@ -48,14 +51,15 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Traducir NEON (vectores), atómicos y accesos exclusivos.
-2. Encontrar las funciones de una librería sin símbolos: hoy solo se traducen las que tienen nombre.
+1. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
+2. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
 3. Importaciones: libc, libc++, pthread, zlib, JNI.
 4. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
 5. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.
 6. Los hooks del mod sobre el código recompilado.
 
-Límite conocido: escribir un registro `s` y leerlo después como `d` no borra la mitad superior.
+Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
+la misma dirección no lo respeta.
 
 Si más adelante se reutiliza código del runtime de Reflourished-Darwin, este proyecto deberá
 respetar su licencia (GPLv2).

@@ -103,8 +103,7 @@ def run(seed):
         open(p("f.c"), "w").write(program(seed)); open(p("m.c"), "w").write(MAIN)
         sh = lambda *c: subprocess.run(c, capture_output=True, text=True, timeout=60)
         o = R = random.Random(seed).choice(["-O1", "-O2", "-Os"])
-        r = sh("clang", "--target=aarch64-linux-android21", "-ffreestanding", o, "-w", "-ffp-contract=off", "-fno-vectorize",
-               "-fno-slp-vectorize", "-fPIC", "-fvisibility=hidden", "-nostdlib", "-shared", "-fuse-ld=lld", p("f.c"), "-o", p("f.so"))
+        r = sh("clang", "--target=aarch64-linux-android21", "-ffreestanding", o, "-w", "-ffp-contract=off", "-fPIC", "-fvisibility=hidden", "-nostdlib", "-shared", "-fuse-ld=lld", p("f.c"), "-o", p("f.so"))
         if r.returncode:
             return seed, "BUILD " + r.stderr[-300:]
         r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", p("f.so"), "-o", p("g.c"))

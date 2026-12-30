@@ -1,0 +1,153 @@
+/* What translated code needs: the guest's registers, its little-endian memory, its arithmetic. */
+#ifndef GUEST_H
+#define GUEST_H
+#include <stdint.h>
+#include <string.h>
+
+/* s is the low half of d, on either host. Writing s leaves the upper half alone, where ARM64
+ * clears it: code that writes s and then reads d as a double is not handled. */
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+typedef union { struct { uint32_t hi_; float s; }; double d; uint64_t raw; } freg;
+#else
+typedef union { float s; double d; uint64_t raw; } freg;
+#endif
+typedef struct { uint64_t x[32]; freg f[32]; } Ctx;             /* x[31] is sp */
+typedef struct { uint32_t va; void (*fn)(Ctx *); const char *name; } GuestFn;
+typedef struct { uint32_t at, target; } GuestReloc;
+
+extern uint32_t guest_base;                                      /* where the library's image is loaded */
+#define GUEST(va) ((uint64_t)(uint32_t)(guest_base + (va)))
+void guest_trap(uint32_t va) __attribute__((noreturn));
+extern const uint32_t guest_image_size;
+extern void (**guest_table)(Ctx *);                              /* one slot per guest instruction */
+static inline void guest_call(Ctx *c, uint32_t addr) {           /* call through a function pointer */
+    uint32_t va = addr - guest_base;
+    void (*fn)(Ctx *) = va < guest_image_size && !(va & 3) ? guest_table[va >> 2] : 0;
+    if (!fn) guest_trap(va);
+    fn(c);
+}
+
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define LE16(v) __builtin_bswap16(v)
+#define LE32(v) __builtin_bswap32(v)
+#else
+#define LE16(v) (v)
+#define LE32(v) (v)
+#endif
+/* Host addresses are 32-bit; the tests also run on a 32-bit host, so no pointer is truncated. */
+#define PTR(T, a) ((T *)(uintptr_t)(uint32_t)(a))
+typedef uint16_t __attribute__((may_alias)) a16;
+typedef uint32_t __attribute__((may_alias)) a32;
+
+static inline uint8_t  ldu8 (uint32_t a) { return *PTR(uint8_t, a); }
+static inline int8_t   lds8 (uint32_t a) { return (int8_t)ldu8(a); }
+static inline uint16_t ldu16(uint32_t a) { return LE16(*PTR(a16, a)); }
+static inline int16_t  lds16(uint32_t a) { return (int16_t)ldu16(a); }
+static inline uint32_t ldu32(uint32_t a) { return LE32(*PTR(a32, a)); }
+static inline int32_t  lds32(uint32_t a) { return (int32_t)ldu32(a); }
+static inline uint64_t ldu64(uint32_t a) { return ldu32(a) | (uint64_t)ldu32(a + 4) << 32; }
+static inline void stu8 (uint32_t a, uint8_t v)  { *PTR(uint8_t, a) = v; }
+static inline void stu16(uint32_t a, uint16_t v) { *PTR(a16, a) = LE16(v); }
+static inline void stu32(uint32_t a, uint32_t v) { *PTR(a32, a) = LE32(v); }
+static inline void stu64(uint32_t a, uint64_t v) { stu32(a, (uint32_t)v); stu32(a + 4, (uint32_t)(v >> 32)); }
+
+/* PowerPC moves bits between integer and FP registers through memory. The volatile slot makes each
+ * move its own short trip; without it GCC tends to keep the whole variable in memory. */
+static inline float    bits2f32(uint32_t v) {
+    if (__builtin_constant_p(v)) { float f; memcpy(&f, &v, 4); return f; }
+    volatile union { uint32_t u; float f; } t; t.u = v; return t.f;
+}
+static inline double   bits2f64(uint64_t v) { double f; memcpy(&f, &v, 8); return f; }
+static inline uint32_t f2bits32(float f)  { volatile union { uint32_t u; float f; } t; t.f = f; return t.u; }
+static inline uint64_t f2bits64(double f) { uint64_t v; memcpy(&v, &f, 8); return v; }
+static inline float  ldf32(uint32_t a) { return bits2f32(ldu32(a)); }
+static inline double ldf64(uint32_t a) { return bits2f64(ldu64(a)); }
+static inline void stf32(uint32_t a, float v)  { stu32(a, f2bits32(v)); }
+static inline void stf64(uint32_t a, double v) { stu64(a, f2bits64(v)); }
+
+#define SH(w) \
+static inline uint##w##_t lsl##w(uint##w##_t v, unsigned n) { return v << n; } \
+static inline uint##w##_t lsr##w(uint##w##_t v, unsigned n) { return v >> n; } \
+static inline uint##w##_t asr##w(uint##w##_t v, unsigned n) { return (uint##w##_t)((int##w##_t)v >> n); } \
+static inline uint##w##_t ror##w(uint##w##_t v, unsigned n) { return n ? v >> n | v << (w - n) : v; } \
+static inline uint##w##_t extr##w(uint##w##_t h, uint##w##_t l, unsigned n) { return n ? l >> n | h << (w - n) : l; } \
+static inline uint##w##_t udiv##w(uint##w##_t a, uint##w##_t b) { return b ? a / b : 0; } \
+static inline uint##w##_t sdiv##w(uint##w##_t a, uint##w##_t b) { \
+    return !b ? 0 : b == (uint##w##_t)-1 ? 0 - a : (uint##w##_t)((int##w##_t)a / (int##w##_t)b); }
+SH(32) SH(64)
+
+static inline uint32_t clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32; }
+static inline uint64_t clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64; }
+static inline uint32_t rev_32(uint32_t v) { return __builtin_bswap32(v); }
+static inline uint64_t rev_64(uint64_t v) { return __builtin_bswap64(v); }
+static inline uint32_t rev16_32(uint32_t v) { return (v & 0xff00ff00u) >> 8 | (v & 0x00ff00ffu) << 8; }
+static inline uint64_t rev16_64(uint64_t v) { return (uint64_t)rev16_32((uint32_t)(v >> 32)) << 32 | rev16_32((uint32_t)v); }
+static inline uint32_t rbit_32(uint32_t v) {
+    v = (v >> 1 & 0x55555555u) | (v & 0x55555555u) << 1;
+    v = (v >> 2 & 0x33333333u) | (v & 0x33333333u) << 2;
+    v = (v >> 4 & 0x0f0f0f0fu) | (v & 0x0f0f0f0fu) << 4;
+    return __builtin_bswap32(v);
+}
+static inline uint64_t rbit_64(uint64_t v) { return (uint64_t)rbit_32((uint32_t)v) << 32 | rbit_32((uint32_t)(v >> 32)); }
+static inline uint64_t umulh(uint64_t a, uint64_t b) {
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t m = ah * bl + (al * bl >> 32), n = al * bh + (uint32_t)m;
+    return ah * bh + (m >> 32) + (n >> 32);
+}
+static inline uint64_t smulh(uint64_t a, uint64_t b) {
+    return umulh(a, b) - ((int64_t)a < 0 ? b : 0) - ((int64_t)b < 0 ? a : 0);
+}
+
+/* nzcv: N=8 Z=4 C=2 V=1, as in the instruction's immediate */
+#define FL(w) \
+static inline uint32_t f_sub##w(uint##w##_t a, uint##w##_t b) { uint##w##_t r = a - b; \
+    return (uint32_t)(r >> (w - 1)) << 3 | (r == 0) << 2 | (a >= b) << 1 | (uint32_t)(((a ^ b) & (a ^ r)) >> (w - 1)); } \
+static inline uint32_t f_add##w(uint##w##_t a, uint##w##_t b) { uint##w##_t r = a + b; \
+    return (uint32_t)(r >> (w - 1)) << 3 | (r == 0) << 2 | (r < a) << 1 | (uint32_t)((~(a ^ b) & (a ^ r)) >> (w - 1)); } \
+static inline uint32_t f_logic##w(uint##w##_t a, uint##w##_t b) { (void)b; \
+    return (uint32_t)(a >> (w - 1)) << 3 | (a == 0) << 2; }
+FL(32) FL(64)
+static inline uint32_t f_fcmp(double a, double b) { return a == b ? 6 : a < b ? 8 : a > b ? 2 : 3; }
+static inline int cc_eq(uint32_t f) { return f >> 2 & 1; }
+static inline int cc_hs(uint32_t f) { return f >> 1 & 1; }
+static inline int cc_mi(uint32_t f) { return f >> 3 & 1; }
+static inline int cc_vs(uint32_t f) { return f & 1; }
+static inline int cc_hi(uint32_t f) { return (f & 6) == 2; }
+static inline int cc_ge(uint32_t f) { return (f >> 3 & 1) == (f & 1); }
+static inline int cc_gt(uint32_t f) { return !(f & 4) && cc_ge(f); }
+static inline int cc_ne(uint32_t f) { return !cc_eq(f); }
+static inline int cc_lo(uint32_t f) { return !cc_hs(f); }
+static inline int cc_pl(uint32_t f) { return !cc_mi(f); }
+static inline int cc_vc(uint32_t f) { return !cc_vs(f); }
+static inline int cc_ls(uint32_t f) { return !cc_hi(f); }
+static inline int cc_lt(uint32_t f) { return !cc_ge(f); }
+static inline int cc_le(uint32_t f) { return !cc_gt(f); }
+
+/* AArch64 saturates and turns NaN into 0; C leaves both undefined */
+#ifdef __powerpc__
+static inline uint32_t fcvtzs32(double v) {                       /* fctiwz saturates as ARM64 does, NaN aside */
+    volatile union { double d; uint32_t w[2]; } t;
+    double r;
+    if (v != v) return 0;
+    __asm__("fctiwz %0,%1" : "=d"(r) : "d"(v));
+    t.d = r;
+    return t.w[1];
+}
+#else
+static inline uint32_t fcvtzs32(double v) { return v != v ? 0 : v >= 2147483647.0 ? 0x7fffffffu : v <= -2147483648.0 ? 0x80000000u : (uint32_t)(int32_t)v; }
+#endif
+static inline uint32_t fcvtzu32(double v) { return !(v > 0) ? 0 : v >= 4294967295.0 ? 0xffffffffu : (uint32_t)v; }
+static inline uint64_t fcvtzs64(double v) { return v != v ? 0 : v >= 9223372036854775808.0 ? INT64_MAX : v <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (uint64_t)(int64_t)v; }
+static inline uint64_t fcvtzu64(double v) { return !(v > 0) ? 0 : v >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)v; }
+float g_sqrtf(float v);
+double g_sqrt(double v);
+
+/* runtime/guest.c */
+extern const uint32_t guest_reloc_count, guest_fn_count;
+extern const uint8_t guest_image[];
+extern const GuestReloc guest_relocs[];
+extern const GuestFn guest_fns[];
+int guest_load(void);
+uint32_t guest_alloc(uint32_t size);                             /* zeroed, 16-byte aligned */
+uint64_t guest_run(const char *name, int nargs, const uint64_t *args);
+#endif

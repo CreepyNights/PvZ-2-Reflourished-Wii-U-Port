@@ -14,7 +14,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
 
 ## Uso
 
-    pip install capstone pyelftools
+    python -m pip install capstone pyelftools
     python3 recomp/recomp.py apk juego.apk     # analiza tu APK; no lo modifica
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
     make wiiu                                  # build/a64bench.wuhb (necesita Docker)
@@ -31,6 +31,17 @@ resultado queda también en `a64bench.txt`, en la raíz de la SD.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Crecimiento medido: 3,7 veces (3248 -> 12048 bytes) en los kernels.
 - En Cemu 2.6 coincidieron los cinco kernels de la primera versión (sin `k_calls`). Sus tiempos dependen del PC, no de la consola.
+
+En una Wii U real (921 MiB libres en un solo bloque), con los seis resultados correctos:
+
+| Kernel | Nativo (ms) | Recompilado (ms) | Ratio |
+|---|---|---|---|
+| `k_entities` | 10,8 | 24,0 | 2,23x |
+| `k_sprites` | 21,9 | 20,2 | 0,92x |
+| `k_unpack` | 20,6 | 27,5 | 1,33x |
+| `k_hash64` | 9,4 | 9,9 | 1,05x |
+| `k_calls` | 20,7 | 43,3 | 2,10x |
+| `k_edges` | 3,1 | 3,2 | 1,02x |
 
 Las llamadas solo guardan argumentos, resultados y `sp`, según el convenio de llamada de ARM64. El
 código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`) necesitará trato aparte.

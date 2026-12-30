@@ -10,9 +10,13 @@ in runtime/guest.h. Guest pointers are 64-bit values holding a 32-bit host addre
 An instruction the translator does not know is an error, never a silent guess.
 """
 import argparse, collections, os, re, sys, tempfile, zipfile
-from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
-from capstone import arm64_const as A
-from elftools.elf.elffile import ELFFile
+try:
+    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+    from capstone import arm64_const as A
+    from elftools.elf.elffile import ELFFile
+except ModuleNotFoundError as e:
+    sys.exit(f"Falta el modulo de Python '{e.name}'. Instalalo con:\n"
+             "  python -m pip install capstone pyelftools")
 
 OP_REG, OP_IMM, OP_MEM, OP_FP = A.ARM64_OP_REG, A.ARM64_OP_IMM, A.ARM64_OP_MEM, A.ARM64_OP_FP
 SFT = {A.ARM64_SFT_LSL: "lsl", A.ARM64_SFT_LSR: "lsr", A.ARM64_SFT_ASR: "asr", A.ARM64_SFT_ROR: "ror"}
@@ -629,6 +633,8 @@ def coverage(a):
 
 
 def apk(a):
+    if not os.path.isfile(a.apk):
+        sys.exit(f"No existe el archivo: {a.apk}")
     with zipfile.ZipFile(a.apk) as z, tempfile.TemporaryDirectory() as tmp:
         libs = [i for i in z.infolist() if i.filename.startswith("lib/") and i.filename.endswith(".so")]
         print("ABIs:", ", ".join(sorted({i.filename.split("/")[1] for i in libs})) or "none")

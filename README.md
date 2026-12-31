@@ -47,7 +47,7 @@ la copia de las claves de tu consola que Aroma deja en la SD (no la compartas). 
     python recomp/title.py test --otp H:/wiiu/backups/otp.bin
     python recomp/title.py out/pvz2 --otp H:/wiiu/backups/otp.bin
 
-La prueba arranca en una Wii U real con sus 90 MiB de código, y deja 848 MiB de memoria. El juego, aún sin probar.
+La prueba arranca en una Wii U real con sus 90 MiB de código, y deja 848 MiB de memoria.
 
 La compilación se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
 resultado contiene código del juego: es para tu consola, no para compartir.
@@ -95,8 +95,8 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Cargar el juego en la consola: son 91 MiB de código, y Aroma da 64 a los `.wuhb` (error 160-2200 al abrirlo).
-   Un título instalado puede pedir hasta 224. Después, corregir lo que falle.
+1. Seguir el arranque en la consola: instalado como título, el juego se inicia, el mod lo modifica y empieza a abrir
+   sus datos (`.obb`). `pvz2.txt`, en la SD, dice hasta dónde llega. Todavía no hay imagen.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp` y Java (JNI). Los

@@ -50,7 +50,11 @@ extern const unsigned char *glGetString(unsigned);
 extern int slCreateEngine(void *, unsigned, void *, unsigned, void *, void *);
 extern const void *const SL_IID_PLAY, *const SL_IID_ENGINE;
 extern unsigned long pthread_self(void);
-__asm__(".text\n nop\n secret: add w0, w0, #42\n ret\n nop\n secret2: add w0, w0, #53\n ret");   /* in no table, and nothing here uses them */
+__asm__(".text\n nop\n secret: add w0, w0, #42\n ret\n nop\n secret2: add w0, w0, #53\n ret\n"
+        /* a function with numbers among its instructions, after which comes one that is only named by adrp and add */
+        " .p2align 3\n numbers: cbz w0, 2f\n ldr s0, 1f\n ldr s1, 1f + 4\n fadd s0, s0, s1\n b 3f\n1: .float 1048.576, 2960.5\n2: fmov s0, wzr\n3: ret\n .quad 0x4539150445391504\n hidden: add w0, w0, #64\n ret");
+extern float numbers(int) __attribute__((visibility("hidden")));
+extern int hidden(int) __attribute__((visibility("hidden")));   /* in no table, and nothing here uses them */
 static unsigned long first;
 __attribute__((visibility("default"))) void note(const char *s, long v) { __android_log_print(4, "game", "%s %ld%s", s, v, pthread_self() == first ? "" : " (drawing thread)"); }
 __attribute__((visibility("default"), noinline)) int damage(int n) { __asm__ volatile(""); return n + 1; }
@@ -131,6 +135,16 @@ __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *v, void *x) {
     vm = v;
     JNIEnv *e = env();
     note("game OnLoad", nimble_ready);
+    static int (*volatile named)(int);
+    named = hidden;
+    float n = numbers(1);
+    if (n < 4009.07f || n > 4009.08f || numbers(0) != 0 || named(3) != 67) note("numbers among the code", (long)n);
+    JNIEnv *le;
+    (*v)->GetEnv(v, (void **)&le, JNI_VERSION_1_6);
+    jclass some = (*le)->FindClass(le, "com/ea/nimble/Utility"), cls = (*le)->GetObjectClass(le, some);
+    jobject loader = (*le)->CallObjectMethod(le, some, (*le)->GetMethodID(le, cls, "getClassLoader", "()Ljava/lang/ClassLoader;"));
+    jmethodID load = loader ? (*le)->GetMethodID(le, (*le)->GetObjectClass(le, loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : 0;
+    if (!loader || !(*le)->IsSameObject(le, some, (*le)->CallObjectMethod(le, loader, load, (*le)->NewStringUTF(le, "com.ea.nimble.Utility")))) note("no class loader", 0);
     static const JNINativeMethod a[] = { { "Native_GameAppInitialize", "", initialize }, { "Native_applicationWillFinishLaunching", "", will_finish }, { "Native_applicationDidFinishLaunching", "", did_finish },
         { "Native_NotifyAppRunning", "", running }, { "Native_applicationWillBecomeForeground", "", foreground }, { "Native_NotifySurfaceChange", "", surface }, { "Native_applicationDidBecomeActive", "", active } };
     static const JNINativeMethod b[] = { { "Native_onSurfaceCreated", "", created }, { "Native_onSurfaceChanged", "", changed }, { "Native_onDrawFrame", "", draw }, { "PumpMessageQueue", "", pump } };

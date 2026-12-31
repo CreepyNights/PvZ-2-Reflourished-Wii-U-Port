@@ -254,7 +254,7 @@ class Program:
         self.libs, self.imports, index = libs, [], {}
         self.image_end = max(l.image_end for l in libs)              # imports get addresses after the image, 16 bytes each
         by_name = {l.soname: l for l in libs}
-        self.order, seen = [], set()
+        self.order, seen, self.literals = [], set(), frozenset()
 
         def visit(l):                                                # constructors: a library's needs come first
             if l.soname not in seen:
@@ -324,12 +324,37 @@ class Code(dict):
         self.data = lambda: data
 
 
+class Word:
+    """Data between a function's instructions, or a word that is no instruction: the program must not get there"""
+    mnemonic, operands, op_str = ".word", (), ""
+
+    def __init__(self, va):
+        self.address = va
+
+
+def literal(i):
+    """The addresses of the words that an ldr reads from beside the code"""
+    if i.mnemonic not in ("ldr", "ldrsw") or i.operands[1].type != OP_IMM:
+        return ()
+    n = {"x": 8, "d": 8, "q": 16}.get(i.op_str[0], 4) if i.mnemonic == "ldr" else 4
+    return range(i.operands[1].imm, i.operands[1].imm + n, 4)
+
+
 class Fn:
     def __init__(self, lib, md, va, size):
         self.lib, self.va, self.end = lib, va, va + size
-        self.ins = list(md.disasm(lib.read(va, size), va))
-        if len(self.ins) * 4 != size:
-            raise Unsupported(f"undecodable word in function {va:#x}")
+        self.ins, code, data, self.unknown = [], lib.read(va, size), set(), []
+        while len(self.ins) * 4 < size:
+            for i in md.disasm(code[len(self.ins) * 4:], va + len(self.ins) * 4):
+                if i.address not in data:
+                    data.update(literal(i))
+                self.ins.append(i)
+            if len(self.ins) * 4 < size:
+                self.ins.append(Word(va + len(self.ins) * 4))
+                if self.ins[-1].address not in data:
+                    self.unknown.append(f"undecodable word at {self.ins[-1].address:#x}")
+        if data:
+            self.ins = [Word(i.address) if i.address in data else i for i in self.ins]
         self.used, self.fused, self.written = set(), set(), set()
         self.fkind = {}                       # FP register -> widths this function uses it with
         self.flag = None                      # (kind, width) of the last flag setter in this block
@@ -967,10 +992,17 @@ class Fn:
             if i.address in starts or has_br:
                 self.flag = None
             self.written = set()
-            text.append(self.one(i))
+            try:
+                text.append(f"guest_trap({i.address:#x}u);" if i.mnemonic == ".word" else self.one(i))
+            except Unsupported as e:                                 # matters only if the program gets there
+                why = str(e).replace("\\", "").replace('"', "'")
+                self.unknown.append(why)
+                text.append(f'guest_stop("{i.address:#x}: {why}");')
             writes.append(self.written)
             if i.mnemonic in ("bl", "blr"):
                 self.flag = None
+        if len(self.unknown) * 8 > len(self.ins):                    # hardly code
+            raise Unsupported(self.unknown[0])
         used = {("x", r) for r in self.used} | {("f", r) for r in self.fused}
         sp = used & {("x", 31)}
         dirty, enter = self.dirty_sets(writes, has_br)
@@ -1027,7 +1059,7 @@ class Fn:
         return re.sub(r"\bf(\d+)\.[sd]\b", sub, t)
 
 
-ENDS = ("b", "br", "ret", "udf", "brk")
+ENDS = ("b", "br", "ret", "udf", "brk", ".word")
 SETJMP = {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"}
 
 
@@ -1069,10 +1101,11 @@ def worker(jobs):
     for va, size in jobs:
         try:
             f = Fn(W_LIB, W_MD, va, size)
-            out.append((va, f.emit(), f.calls, None, f.odd if f.anywhere else 0))
+            text = f.emit()
+            out.append((va, text, f.calls, None, f.odd if f.anywhere else 0, f.unknown))
         except Exception as e:                                       # not only Unsupported: data taken for code can say anything
             why = (str(e) if isinstance(e, Unsupported) else f"{type(e).__name__} {e}").replace("\\", "").replace('"', "'")
-            out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False))
+            out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False, []))
     return out
 
 
@@ -1089,6 +1122,11 @@ def extent(lib, md, t, starts, funcs=None):
         end = min(end, starts[k + 1])
     far, va = t, t
     while va < end:
+        if va in lib.literals and va != t:
+            if va > far:
+                break
+            va += 4
+            continue
         i = next(md.disasm(lib.read(va, 4), va), None)
         if i is None:
             break
@@ -1143,6 +1181,35 @@ def by_number(lib):
     return {game.at + v for v in found if v & 3 == 0 and game.in_code(game.at + v)}
 
 
+def beside_code(lib):
+    """What the code itself says: {address of code that it takes: whether by adrp and add, which is only done for
+    functions}, and the words that it reads as data"""
+    taken, words = {}, set()
+    for s in lib.code:
+        at, page = s["sh_addr"] - 4, {}
+        for (w,) in struct.iter_unpack("<I", s.data()[:s["sh_size"] & ~3]):
+            at += 4
+            top = w >> 24
+            if top & 0x1f == 0x10:                                   # adr, adrp
+                v = (w >> 5 & 0x7ffff) << 2 | w >> 29 & 3
+                v -= (v & 1 << 20) << 1
+                if w >> 31:
+                    page[w & 31] = (at & ~4095) + (v << 12)
+                else:
+                    taken.setdefault(at + v, False)
+            elif w >> 22 == 0x244:                                   # add x, x, #n
+                if w >> 5 & 31 in page:
+                    taken[page[w >> 5 & 31] + (w >> 10 & 0xfff)] = True
+            elif top & 0x3b == 0x18 and w >> 30 != 3:                # ldr from beside the code
+                v = w >> 5 & 0x7ffff
+                v = at + ((v - ((v & 1 << 18) << 1)) << 2)
+                n = 4 << (w >> 30) if top & 4 else 8 if w >> 30 == 1 else 4
+                words.update(range(v, v + n, 4))
+            elif w & 0xfffffc1f == 0xd65f0000:
+                page = {}
+    return {t: sure for t, sure in taken.items() if t & 3 == 0 and lib.in_code(t) and t not in words}, words
+
+
 def gaps(lib, md, funcs):
     """Functions in the stretches of code that belong to none of the known ones: {start: size}"""
     out, known = {}, sorted(funcs.items())
@@ -1153,7 +1220,7 @@ def gaps(lib, md, funcs):
             end = min(known[k][0], stop) if k < len(known) else stop
             while at < end:
                 w = int.from_bytes(lib.read(at, 4), "little") if at + 4 <= end else 0
-                if w == 0xd503201f or w >> 16 == 0:                  # padding
+                if w == 0xd503201f or w >> 16 == 0 or at in lib.literals and not saves(w):   # padding, data
                     at += 4
                     continue
                 size = min(extent(lib, md, at, [end], {}), end - at)
@@ -1165,9 +1232,9 @@ def gaps(lib, md, funcs):
                 last = words[0]                                      # before any padding
                 for n in range(1, len(words)):                       # a call that never returns can end a function without a ret
                     w = words[n]
-                    if w == 0xd503201f:
+                    if w == 0xd503201f or at + 4 * n in lib.literals and not saves(w):
                         continue
-                    if (last >> 26 == 0x25 or ended(last)) and (saves(w) or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0):
+                    if (last >> 26 == 0x25 or ended(last)) and (saves(w) or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0 or at + 4 * n - 4 in lib.literals):
                         t = at + 4 * n                               # to its own end: the rest may be many functions
                         out[t] = min(extent(lib, md, t, [end], {}) or 4, size - 4 * n)
                         if first == at:
@@ -1187,9 +1254,9 @@ def translate(a):
     whole = not a.o.endswith(".c")
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
     md.detail = True
-    done, errs, guessed, wild, swept, sizes = {}, collections.Counter(), 0, [], None, {}
+    done, errs, guessed, wild, swept, sizes, partly = {}, collections.Counter(), 0, [], None, {}, {}
     pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
-    named = by_number(lib)
+    named, taken, lib.literals = by_number(lib), *beside_code(lib)
     starts = sorted(lib.funcs)
     word = lambda t: int.from_bytes(lib.read(t, 4), "little")
 
@@ -1200,10 +1267,10 @@ def translate(a):
 
     def begins(t):
         """Whether t looks like the start of a function: after the end of another and, if tables say it is inside one, saving registers"""
-        after = t - 4 < lib.at_least(t) or ended(word(t - 4))
+        after = t - 4 < lib.at_least(t) or t - 4 in lib.literals or ended(word(t - 4))
         return t in lib.funcs or (after and saves(word(t)) if inside(t) else after or saves(word(t)))
     known = named & set(starts)
-    new = {t for t in named - known - pointers if begins(t)}
+    new = {t for t in named - known - pointers if begins(t)} | {t for t, sure in taken.items() if t not in pointers and t not in lib.funcs and (begins(t) or sure and not inside(t))}
     pointers |= new
     # Data taken for code can call the middle of a function, whose jumps back would then ask for more and
     # more of its middle: what such code wants must look like a function
@@ -1216,7 +1283,9 @@ def translate(a):
         jobs, wanted = sorted(todo.items()), set()
         chunks = [jobs[k:k + 200] for k in range(0, len(jobs), 200)]
         for n, res in enumerate(pool.imap_unordered(worker, chunks) if pool else map(worker, chunks)):
-            for va, text, calls, why, any_ in res:
+            for va, text, calls, why, any_, unknown in res:
+                if unknown:
+                    partly[va] = unknown[0]
                 if any_ and va in doubtful and len(text) > 400000:   # a jump to anywhere in it: hours for the compiler
                     text, calls, why, any_ = f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{va:#x}: a jump not recognised"); }}\n', set(), "a long one with a jump not recognised", 0
                 done[va] = text
@@ -1310,7 +1379,9 @@ def translate(a):
         print("relocation types not handled:", dict(lib.odd_relocs))
     for va, why in sorted(errs.items())[:a.top if whole else None]:
         print(f"  stub {lib.names.get(va, hex(va))}: {why}", file=sys.stdout if whole else sys.stderr)
-    if errs and a.strict:
+    if partly:
+        print(f"  {len(partly)} functions with something not known, which stops the program if it gets there: " + "; ".join(f"{k:#x} {v}" for k, v in sorted(partly.items())[:6]))
+    if (errs or partly) and a.strict:
         sys.exit(1)
 
 

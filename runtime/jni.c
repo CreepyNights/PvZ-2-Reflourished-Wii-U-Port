@@ -571,6 +571,13 @@ static uint32_t object(void (*const *t)(Ctx *), uint32_t n) {    /* a pointer to
 #define A(name) static void a_##name(JCall *j)
 #define ARG(n) JOBJ(j->arg[n])
 A(getClass) { j->ret = ADDR(&j->self->cls->self); }
+A(loader) { j->ret = ADDR(jni_new(j->c, "java/lang/ClassLoader")); }
+A(load_class) {                                                  /* its names have dots */
+    char *s = copy(jni_text(ARG(0)));
+    for (char *p = s; *p; p++) if (*p == '.') *p = '/';
+    j->ret = *s ? ADDR(jni_class_object(s)) : 0;
+    free(s);
+}
 A(same) { j->ret = j->self == ARG(0); }
 A(hash) { j->ret = ADDR(j->self) >> 4; }
 A(class_name) {
@@ -682,7 +689,9 @@ A(next) {
     { cls, "booleanValue", a_int_value }, { cls, "charValue", a_int_value }, { cls, "floatValue", a_float_value }, { cls, "doubleValue", a_double_value }
 static const JAnswer basics[] = {
     { "java/lang/Object", "getClass", a_getClass }, { "java/lang/Object", "equals", a_same }, { "java/lang/Object", "hashCode", a_hash },
-    { "java/lang/Class", "getName", a_class_name },
+    { "java/lang/Class", "getName", a_class_name }, { "java/lang/Class", "getClassLoader", a_loader }, { "java/lang/Class", "forName", a_load_class },
+    { "java/lang/ClassLoader", "loadClass", a_load_class }, { "java/lang/ClassLoader", "findClass", a_load_class },
+    { "android/content/Context", "getClassLoader", a_loader },
     { "java/lang/Throwable", "getMessage", a_message }, { "java/lang/Throwable", "getLocalizedMessage", a_message }, { "java/lang/Throwable", "<init>", a_throwable },
     { "java/lang/String", "toString", a_self }, { "java/lang/String", "length", a_string_length }, { "java/lang/String", "equals", a_string_equals },
     BOX("java/lang/Integer"), BOX("java/lang/Long"), BOX("java/lang/Boolean"), BOX("java/lang/Float"), BOX("java/lang/Double"), BOX("java/lang/Short"), BOX("java/lang/Byte"), BOX("java/lang/Character"),

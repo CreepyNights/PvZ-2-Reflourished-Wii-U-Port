@@ -140,7 +140,7 @@ static inline int cc_lt(uint32_t f) { return !cc_ge(f); }
 static inline int cc_le(uint32_t f) { return !cc_gt(f); }
 
 /* AArch64 saturates and turns NaN into 0; C leaves both undefined */
-#ifdef __powerpc__
+#if defined __powerpc__ || defined __PPC__   /* devkitPPC only has the second */
 static inline uint32_t fcvtzs32(double v) {                       /* fctiwz saturates as ARM64 does, NaN aside */
     volatile union { double d; uint32_t w[2]; } t;
     double r;
@@ -186,7 +186,7 @@ static inline int64_t g_sat(int64_t v, int64_t lo, int64_t hi) { return v < lo ?
 void host_relax(unsigned n);                                     /* the n-th time a lock was found taken */
 int guest_cas32(uint32_t *p, uint32_t want, uint32_t v);         /* host byte order */
 static inline uint64_t ldx64(uint32_t a) {                       /* both halves at once: only the FPU can */
-#ifdef __powerpc__
+#if defined __powerpc__ || defined __PPC__   /* devkitPPC only has the second */
     union { double d; uint64_t u; } v;
     __asm__("lfd%U1%X1 %0,%1" : "=d"(v.d) : "m"(*PTR(uint64_t, a)));
     return __builtin_bswap64(v.u);

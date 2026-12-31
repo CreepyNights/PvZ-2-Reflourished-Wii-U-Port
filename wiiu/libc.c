@@ -2,6 +2,7 @@
 #include "host.h"
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <malloc.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -41,26 +42,51 @@ static void compare(const char *got, const char *want, const char *end) {
     say("%d of %d lines equal", line - bad, line);
 }
 
+static volatile int done;
+static const char *volatile result;                              /* grows while the test runs */
+static int threads(int n, void *p) {
+    (void)n; (void)p;
+    result = PTR(char, guest_run("thread_progress", 0, 0));
+    guest_run("thread_test", 0, 0);
+    done = 1;
+    return 0;
+}
+
 static void run(const char *sd) {
     struct stat st;
+    OSTime t;
     int k = 0;
     say("a64libc: Android's C library and threads on the Wii U");
     do snprintf(guest_root, sizeof guest_root, "%s/a64libc-%d", sd, k++); while (k < 100 && !stat(guest_root, &st));
     if (mkdir(guest_root, 0777)) { say("cannot make a folder on the SD card"); return; }
     if (!guest_load()) { say("not enough memory"); return; }
     guest_missing(missing);
+#ifndef THREADS_ONLY                                             /* Cemu stops at the first ftruncate */
     say("running...");
-    OSTime t = OSGetTime();
+    t = OSGetTime();
     const char *text = PTR(char, guest_run("libc_test", 1, (uint64_t[]){ guest_alloc(1) }));
     say("ran in %d ms", (int)OSTicksToMilliseconds(OSGetTime() - t));
     compare(text, want_text, strstr(want_text, "== threads"));
     if (rmdir(guest_root)) say("the folder %s was not left empty", guest_root);
-    say("running threads (if this never ends, that is the result)...");
+#endif
+    say("running threads...");
     t = OSGetTime();
-    text = PTR(char, guest_run("thread_test", 0, 0));
+    static OSThread th;
+    void *stack = memalign(16, 1 << 20);
+    if (!stack || !OSCreateThread(&th, threads, 0, NULL, (uint8_t *)stack + (1 << 20), 1 << 20, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1)) { say("no thread for the test"); return; }
+    done = 0;
+    OSResumeThread(&th);
+    int seen = 0, still = 0;
+    while (!done) {
+        OSSleepTicks(OSMillisecondsToTicks(100));
+        const char *at = result ? result : "";
+        for (int n; (n = (int)strcspn(at + seen, "\n")) && at[seen + n]; seen += n + 1) { say("  %.*s", n, at + seen); still = 0; }
+        if (++still == 200) { say("nothing new for 20 seconds; the threads are:"); threads_report(say); say("stopped waiting"); return; }
+    }
     say("ran in %d ms", (int)OSTicksToMilliseconds(OSGetTime() - t));
-    compare(text, strstr(want_text, "== threads"), want_text + strlen(want_text));
+    compare(result, strstr(want_text, "== threads"), want_text + strlen(want_text));
 }
+
 int main(void) {
     char path[256];
     WHBProcInit();

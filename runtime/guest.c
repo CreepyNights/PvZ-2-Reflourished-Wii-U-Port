@@ -27,7 +27,7 @@ static uint32_t lock64;
 static void lock(void) { for (unsigned n = 0; !guest_cas32(&lock64, 0, 1);) host_relax(++n); ACQUIRE; }
 static void unlock(void) { RELEASE; __atomic_store_n(&lock64, 0, __ATOMIC_RELEASE); }
 static void put64(uint32_t a, uint64_t v) {                      /* readers do not take the lock */
-#ifdef __powerpc__
+#if defined __powerpc__ || defined __PPC__   /* devkitPPC only has the second */
     union { double d; uint64_t u; } t = { .u = __builtin_bswap64(v) };
     __asm__("stfd%U0%X0 %1,%0" : "=m"(*PTR(uint64_t, a)) : "d"(t.d));
 #else

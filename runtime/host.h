@@ -47,6 +47,7 @@ extern char guest_root[256];                                     /* the folder t
 int host_path(char *out, uint32_t size, const char *guest);      /* 0: too long */
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size);
 uint32_t thread_id(Ctx *c);
+void threads_report(void (*say)(const char *fmt, ...));
 int guest_futex(Ctx *c);                                         /* 0: an operation that is not known */
 void host_lock(void);                                            /* for the tables of files, mappings and variables */
 void host_unlock(void);

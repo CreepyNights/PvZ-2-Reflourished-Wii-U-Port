@@ -6,7 +6,7 @@ include $(DEVKITPRO)/wut/share/wut_rules
 
 O       := ../build/wiiu
 CFLAGS  := -std=gnu11 -O2 -Wall -Wno-unused-label -Wno-misleading-indentation -ffp-contract=off -fno-tree-vectorize -ffunction-sections $(MACHDEP) \
-           -D__WIIU__ -D__WUT__ -I../runtime -I../bench -I$(WUT_ROOT)/include -I$(PORTLIBS_PATH)/ppc/include
+           -D__WIIU__ -D__WUT__ $(EXTRA) -I../runtime -I../bench -I$(WUT_ROOT)/include -I$(PORTLIBS_PATH)/ppc/include
 LDFLAGS := $(MACHDEP) $(RPXSPECS) -Wl,--gc-sections
 LIBPATHS := -L$(WUT_ROOT)/lib -L$(PORTLIBS_PATH)/ppc/lib
 LIBS    := -lz -lwut -lm

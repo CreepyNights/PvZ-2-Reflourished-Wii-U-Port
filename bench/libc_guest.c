@@ -166,8 +166,10 @@ static void *f_try(void *a) { (void)a; return (void *)(long)(pthread_mutex_trylo
 static void *f_errno(void *a) { ERR = (int)(long)a; for (int i = 0; i < 20; i++) sched_yield(); if (ERR != (int)(long)a) bad++; return 0; }
 static void *f_futex(void *a) { (void)a; for (int i = 0; i < 500; i++) { while (__atomic_load_n(&n32, 2) != 1) syscall(98, &n32, 128, 0, 0, 0, 0); total++; __atomic_store_n(&n32, 0, 3); syscall(98, &n32, 129, 1, 0, 0, 0); } return 0; }
 
+static char progress[1 << 16];
+__attribute__((visibility("default"))) const char *thread_progress(void) { return progress; }
 __attribute__((visibility("default"))) const char *thread_test(void) {
-    char *all = o = malloc(1 << 16); O ma, at_; void *res; T t; long ts[2], t0[2]; int r, v; put("== threads\n");
+    char *all = o = progress; O ma, at_; void *res; T t; long ts[2], t0[2]; int r, v; put("== threads\n");
     pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); pthread_cond_init(&cv2, 0); pthread_rwlock_init(&rw, 0); sem_init(&sem, 0, 0);
     run(f_mutex, N); fmt("mutex %ld", total); total = 0; run(f_atomic, N); fmt("atomic %u %lx %u %u %u %lx %ld %d", n32, big64, n16, n8[0], n8[3], pairs[0], total, bad);
     total = 0; { T w[4]; for (long i = 0; i < 3; i++) pthread_create(&w[i], 0, f_queue, (void *)2); pthread_create(&w[3], 0, f_end, 0); for (int i = 0; i < 4; i++) pthread_join(w[i], 0); } fmt("queue %ld", total);

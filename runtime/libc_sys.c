@@ -25,7 +25,8 @@ I(time) { int32_t ns; int64_t t = now(0, &ns); if (X(0)) stu64(X(0), (uint64_t)t
 I(clock_gettime) { int32_t ns; int64_t t = now(X(0) != 0 && X(0) != 5, &ns); stu64(X(1), (uint64_t)t); stu64(X(1) + 8, (uint64_t)ns); RETI(0); }
 I(gettimeofday) { int32_t ns; int64_t t = now(0, &ns); if (X(0)) { stu64(X(0), (uint64_t)t); stu64(X(0) + 8, (uint64_t)(ns / 1000)); } RETI(0); }
 I(clock) { static int64_t t0; int32_t ns; int64_t t = now(1, &ns); if (!t0) t0 = t; RETL((t - t0) * 1000000 + ns / 1000); }
-static void nap(int64_t s, int64_t ns) { struct timespec t = { (time_t)s, (long)ns }; nanosleep(&t, 0); }
+/* the console's nanosleep writes to its second argument even if it is NULL */
+static void nap(int64_t s, int64_t ns) { struct timespec t = { (time_t)s, (long)ns }, left; nanosleep(&t, &left); }
 I(nanosleep) { nap((int64_t)ldu64(X(0)), (int64_t)ldu64(X(0) + 8)); if (X(1)) { stu64(X(1), 0); stu64(X(1) + 8, 0); } RETI(0); }
 I(usleep) { nap(X(0) / 1000000, X(0) % 1000000 * 1000); RETI(0); }
 

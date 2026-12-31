@@ -23,11 +23,16 @@ typedef struct { OSThread os; } Host;
 static void event_init(Event *e) { OSInitEvent(e, FALSE, OS_EVENT_MODE_AUTO); }
 static void event_set(Event *e) { OSSignalEvent(e); }
 static void event_end(Event *e) { (void)e; }
-static void event_wait(Event *e, int64_t us) { if (us < 0) OSWaitEvent(e); else OSWaitEventWithTimeout(e, (OSTime)OSMicrosecondsToTicks(us)); }
+static void event_wait(Event *e, int64_t us) { if (us < 0) OSWaitEvent(e); else OSWaitEventWithTimeout(e, us * 1000); }   /* nanoseconds, whatever its type says */
 /* Threads of equal priority never interrupt each other unless they have a quantum. */
 #define QUANTUM 5000
 /* The console starts threads with the FPU's non-IEEE mode on: results below 2^-1022 become 0. ARM64 keeps them. */
-static void float_mode(void) { __asm__ volatile("mtfsb0 29"); }
+static void float_mode(void) {                                   /* not with mtfsb0, which Cemu does not know */
+    union { double d; uint64_t u; } v;
+    __asm__ volatile("mffs %0" : "=d"(v.d));
+    v.u &= ~4ull;
+    __asm__ volatile("mtfsf 0xff,%0" : : "d"(v.d));
+}
 void host_relax(unsigned n) { if (n % 64) OSYieldThread(); else OSSleepTicks((OSTime)OSMicrosecondsToTicks(20)); }
 #else
 #include <errno.h>
@@ -60,7 +65,7 @@ void host_relax(unsigned n) { (void)n; sched_yield(); }
 #define FENCE __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define WORD(a) PTR(uint32_t, a)
 enum { WOKEN, CHANGED, TIMEOUT };
-typedef struct Waiter { struct Waiter *next; uint32_t at; int woken; Event ev; } Waiter;
+typedef struct Waiter { struct Waiter *next; uint32_t at, value; int woken; Event ev; } Waiter;
 #define BUCKETS 64
 static struct { Lock l; Waiter *first; } buckets[BUCKETS];
 #define BUCKET(a) &buckets[((a) >> 2 ^ (a) >> 8 ^ (a) >> 14) % BUCKETS]
@@ -82,7 +87,7 @@ static int futex_wait(uint32_t a, uint32_t value, int64_t us) {              /* 
     Waiter w = { 0 }, **p;
     lock_on(&b->l);
     if (get(a) != value) { lock_off(&b->l); return CHANGED; }
-    w.at = a;
+    w.at = a; w.value = value;
     event_init(&w.ev);
     for (p = &b->first; *p; p = &(*p)->next) { }
     *p = &w;
@@ -246,6 +251,21 @@ static int host_start(Thread *t, uint32_t size) {
     return !r;
 }
 #endif
+
+/* For a program that seems stuck: what every thread is doing. Reads without locks. */
+void threads_report(void (*say)(const char *fmt, ...)) {
+    for (Thread *t = threads; t; t = t->next) {
+#ifdef __WIIU__
+        const OSThread *o = t == &first ? 0 : &t->host.os;
+        say("thread %u: fn %x finished %d; os state %d suspended %d pc %x lr %x", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished,
+            o ? (int)o->state : -1, o ? (int)o->suspendCounter : 0, o ? (unsigned)o->context.srr0 : 0, o ? (unsigned)o->context.lr : 0);
+#else
+        say("thread %u: fn %x finished %d", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished);
+#endif
+    }
+    for (int k = 0; k < BUCKETS; k++) for (Waiter *w = buckets[k].first; w; w = w->next)
+        say("waiting at %x (image + %x) while %x; now %x", (unsigned)w->at, (unsigned)(w->at - guest_base), (unsigned)w->value, (unsigned)*WORD(w->at));
+}
 
 /* pthread_attr_t: flags 0, stack base 8, stack size 16, guard size 24, policy 32, priority 36 */
 I(attr_init) { memset(P(0), 0, 56); stu64(X(0) + 16, DEFAULT_STACK); stu64(X(0) + 24, 4096); RETI(0); }

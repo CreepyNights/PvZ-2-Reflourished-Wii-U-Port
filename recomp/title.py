@@ -43,16 +43,16 @@ def app_xml(tid):
                        H("app_type", 0x80000000), H("group_id", tid & 0xffff), H("os_mask", 0, 32)])
 
 
-def meta_xml(tid, name):
+def meta_xml(tid, name):                                             # the values that are not plain are those of a title known to work (NUSspli)
     rows = [U("version", 1), T("product_code", f"WUP-P-{tid & 0xffff:04X}", 32), T("content_platform", "WUP", 32), T("company_code", "0001", 8),
             T("mastering_date", "", 32), U("logo_type"), H("app_launch_type"), H("invisible_flag"), H("no_managed_flag"), H("no_event_log"), H("no_icon_database"),
             H("launching_flag", 4), H("install_flag"), U("closing_msg", 1), U("title_version"), H("title_id", tid, 8), H("group_id", tid & 0xffff), H("boss_id", 0, 8),
-            H("os_version", 0x000500101000400A, 8), H("app_size", 0, 8), H("common_save_size", 0, 8), H("account_save_size", 0, 8), H("common_boss_size", 0, 8),
-            H("account_boss_size", 0, 8), U("save_no_rollback"), H("join_game_id"), H("join_game_mode_mask", 0, 8), U("bg_daemon_enable", 0), U("olv_accesskey"),
+            H("os_version", 0x000500101000400A, 8), H("app_size", 0, 8), H("common_save_size", 0x1790000, 8), H("account_save_size", 0, 8), H("common_boss_size", 0, 8),
+            H("account_boss_size", 0, 8), U("save_no_rollback"), H("join_game_id"), H("join_game_mode_mask", 0, 8), U("bg_daemon_enable", 1), U("olv_accesskey"),
             U("wood_tin"), U("e_manual"), U("e_manual_version"), H("region", 0xffffffff)]
-    rows += [U(f"pc_{n}", 192 if n in ("bbfc", "pegi_fin") else 128) for n in "cero esrb bbfc usk pegi_gen pegi_fin pegi_prt pegi_bbfc cob grb cgsrr oflc reserved0 reserved1 reserved2 reserved3".split()]
+    rows += [U(f"pc_{n}", 192 if n in ("bbfc", "pegi_fin") or n.startswith("reserved") else 128) for n in "cero esrb bbfc usk pegi_gen pegi_fin pegi_prt pegi_bbfc cob grb cgsrr oflc reserved0 reserved1 reserved2 reserved3".split()]
     rows += [U(f"ext_dev_{n}") for n in "nunchaku classic urcc board usb_keyboard etc".split()] + [T("ext_dev_etc_name", "", 512), U("eula_version"), U("drc_use", 1),
-             U("network_use"), U("online_account_use"), U("direct_boot")] + [H(f"reserved_flag{n}") for n in range(8)]
+             U("network_use", 1), U("online_account_use"), U("direct_boot")] + [H(f"reserved_flag{n}", {0: 0x10002, 6: 3}.get(n, 0)) for n in range(8)]
     rows += [T(f"longname_{l}", name, 512) for l in LANGS] + [T(f"shortname_{l}", name, 256) for l in LANGS] + [T(f"publisher_{l}", "homebrew", 256) for l in LANGS]
     return xml("menu", rows + [H(f"add_on_unique_id{n}") for n in range(32)])
 
@@ -151,7 +151,9 @@ def main():
         i = int(tid, 16)
         files = {"code/app.xml": app_xml(i), "code/cos.xml": cos_xml(prog), "meta/meta.xml": meta_xml(i, name), "content/readme.txt": "The game reads its files from the SD card.\n",
                  "meta/iconTex.tga": picture(128, 128, 32, colour), "meta/bootLogoTex.tga": picture(170, 42, 32, colour),
-                 "meta/bootTvTex.tga": picture(1280, 720, 24, colour), "meta/bootDrcTex.tga": picture(854, 480, 24, colour)}
+                 "meta/bootTvTex.tga": picture(1280, 720, 24, colour), "meta/bootDrcTex.tga": picture(854, 480, 24, colour),
+                 "meta/bootMovie.h264": open(f"{build.ROOT}/wiiu/bootMovie.h264", "rb").read(),
+                 "meta/bootSound.btsnd": struct.pack(">II", 2, 0) + bytes(48000 * 4 * 2)}              # two seconds of silence
         for n, data in files.items():
             with open(os.path.join(src, n), "wb") as f:
                 f.write(data.encode() if isinstance(data, str) else data)
@@ -164,6 +166,9 @@ def main():
         for k in (key.hex(), key.hex().upper()):
             said = said.replace(k, "<key>")
         sys.exit("NUSPacker failed\n" + said[-3000:])
+    contents = sum(n.endswith(".app") for n in made)
+    if contents != 9:
+        sys.exit(f"The package has {contents} parts and should have 9: do not install it")
     size = sum(os.path.getsize(os.path.join(out, n)) for n in made)
     print(f"{out}: {size / 2**20:.0f} MiB, title {tid[:8]}-{tid[8:]} \"{name}\"\nCopy that folder into install/ on the SD card.")
 

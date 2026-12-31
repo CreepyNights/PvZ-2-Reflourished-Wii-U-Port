@@ -302,13 +302,15 @@ class Program:
     def callee(self, t):
         """(C function, address still to be translated or None) for a direct call to t"""
         t = self.plt.get(t, t)
+        if not 0 <= t < self.image_end + 16 * len(self.imports):          # data taken for code
+            raise Unsupported(f"a call to {t:#x}, outside the libraries")
         if t >= self.image_end:
             return f"imp_{(t - self.image_end) // 16}", None
         return f"fn_{t:x}", t
 
     def import_name(self, t):
         t = self.plt.get(t, t)
-        return self.imports[(t - self.image_end) // 16][0] if t >= self.image_end else None
+        return self.imports[(t - self.image_end) // 16][0] if 0 <= t - self.image_end < 16 * len(self.imports) else None
 
 
 class Code(dict):
@@ -1064,8 +1066,8 @@ def worker(jobs):
         try:
             f = Fn(W_LIB, W_MD, va, size)
             out.append((va, f.emit(), f.calls, None, f.odd if f.anywhere else 0))
-        except Unsupported as e:
-            why = str(e).replace("\\", "").replace('"', "'")
+        except Exception as e:                                       # not only Unsupported: data taken for code can say anything
+            why = (str(e) if isinstance(e, Unsupported) else f"{type(e).__name__} {e}").replace("\\", "").replace('"', "'")
             out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False))
     return out
 
@@ -1155,7 +1157,8 @@ def gaps(lib, md, funcs):
                         continue
                     saves = w & 0xffc003e0 == 0xa98003e0 or w & 0xffc003ff == 0xd10003ff   # stp ..., [sp, #-n]! or sub sp, sp, #n
                     if (last >> 26 == 0x25 or ended(last)) and (saves or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0):
-                        out[at + 4 * n] = size - 4 * n
+                        t = at + 4 * n                               # to its own end: the rest may be many functions
+                        out[t] = min(extent(lib, md, t, [end], {}) or 4, size - 4 * n)
                     last = w
                 at += max(size, 4)
             if k < len(known):
@@ -1173,11 +1176,14 @@ def translate(a):
     pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
     named = by_number(lib)
     starts = sorted(lib.funcs)
-    def fits(t):                                                 # inside a known function, only right after an end
-        k = bisect.bisect_right(starts, t) - 1
-        return k < 0 or t >= starts[k] + lib.funcs[starts[k]] or ended(int.from_bytes(lib.read(t - 4, 4), "little"))
+    def fits(t, first=starts):                                       # inside a known function, only right after an end
+        k = bisect.bisect_right(first, t) - 1
+        return t in lib.funcs or k < 0 or t >= first[k] + lib.funcs[first[k]] or ended(int.from_bytes(lib.read(t - 4, 4), "little"))
     known = named & set(starts)
     pointers |= {t for t in named - known if fits(t)}
+    # Data taken for code can call the middle of a function, whose jumps back would then ask for more and
+    # more of its middle: what such code wants must look like a function
+    doubtful, middle = set(), set()
     todo = dict(lib.funcs)
     pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member)) if whole else None
     if not whole:
@@ -1188,6 +1194,9 @@ def translate(a):
         for n, res in enumerate(pool.imap_unordered(worker, chunks) if pool else map(worker, chunks)):
             for va, text, calls, why, any_ in res:
                 done[va] = text
+                if va in doubtful:
+                    middle |= {t for t in calls if lib.in_code(t) and not fits(t)}
+                    calls = calls - middle
                 wanted |= calls
                 if any_:
                     wild.append((va, any_[0]))
@@ -1204,10 +1213,14 @@ def translate(a):
                 errs[t] = "a call outside the code"
                 done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: not code"); }}\n'
         guessed += len(todo)
+        doubtful |= {t for t in todo if not fits(t)}
         sizes.update(todo)
         if not todo and swept is None and named:                     # what the mod could still ask for in some other way
             todo = {t: n for t, n in gaps(lib, md, {**lib.funcs, **sizes}).items() if t not in done and lib.can_hook(t)}
             swept = len(todo)
+            doubtful |= set(todo)
+    for t in sorted(middle - set(done)):
+        done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: the middle of a function"); }}\n'
     if pool:
         pool.close()
     img = bytearray(max(v + fs for v, fs, _, _, _ in lib.segs))

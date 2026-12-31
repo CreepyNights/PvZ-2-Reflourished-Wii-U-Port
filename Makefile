@@ -27,10 +27,13 @@ count: build/test-ppc
 build/libc/expected.txt: bench/libc_guest.c bench/libctest.py recomp/recomp.py recomp/flow.py recomp/neon.py
 	python3 bench/libctest.py
 
-build/game/game_a64.c: bench/game_guest.c bench/gametest.py recomp/recomp.py recomp/flow.py recomp/neon.py $(wildcard runtime/*)
+build/game/game_a64.c: bench/game_guest.c bench/scene.c bench/gametest.py recomp/recomp.py recomp/flow.py recomp/neon.py $(wildcard runtime/*)
 	python3 bench/gametest.py
 
-wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c
+build/cafeglsl/lib/libcafeglsl.a:
+	python3 -c "import sys; sys.path.insert(0, 'recomp'); import build; build.cafeglsl()"
+
+wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c build/cafeglsl/lib/libcafeglsl.a
 	docker run --rm -v $(CURDIR):/src -w /src $(IMAGE) make -C wiiu
 
 # every check: about three minutes on four cores

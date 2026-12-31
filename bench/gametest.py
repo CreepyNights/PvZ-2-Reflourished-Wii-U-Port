@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """The start of the game (runtime/game.c) with a tiny stand-in for its four libraries, bench/game_guest.c:
-everything has to happen in Android's order, and the settings must survive to a second run."""
+everything has to happen in Android's order, and the settings must survive to a second run. Here nothing is drawn
+(for that, scene.py), and every variable that a shader is asked for exists: that is the 4 of "scene"."""
 import concurrent.futures as cf, glob, os, subprocess, sys, tempfile
 from libctest import ROOT, RUNTIME, sh
 W = os.path.join(ROOT, "build", "game")
 FIRST = """game constructor 1|game OnLoad 2|mod constructor 0|nimble launch 0|ninth argument com.popcap.SexyAppFramework.AndroidNotification
 obb /sdcard/Android/obb/com.ea.game.pvz2_rfl/main.7.x.obb|started before {n}|starts {n}|name {name}|observer 0|will finish 0|did finish 0|running 1|foreground 0|surface 1|active 0
-textures 1 (drawing thread)|compiled 1 (drawing thread)|sound 0 (drawing thread)|interfaces 1 (drawing thread)|OpenGL ES 2.0|surface changed 12800720 (drawing thread)|screen 12800720 (drawing thread)
+textures 1 (drawing thread)|compiled 1 (drawing thread)|scene 4 (drawing thread)|sound 0 (drawing thread)|interfaces 1 (drawing thread)|OpenGL ES 2.0|surface changed 12800720 (drawing thread)|screen 12800720 (drawing thread)
 view 1280 (drawing thread)|damage 50 (drawing thread)|first pump 0 (drawing thread)|callback 1 (drawing thread)|  about nimble.notification.componentIndependentSetupFinished|  with 0 (drawing thread)
 nimble resume 0 (drawing thread)|first draw 2 (drawing thread)|request sent 0 (drawing thread)|request failed 1 (drawing thread)|callback 77 (drawing thread)|  about news|  with 0 (drawing thread)
 touch 1: phase 0 at 100,200 from 100,200|touch 1: phase 1 at 110,210 from 100,200|touch 1: phase 3 at 120,220 from 110,210|key 4 1|key 4 0"""
@@ -24,7 +25,7 @@ def main():
             at = {l.split()[2]: l.split()[0] for l in sh("llvm-nm", libs[2]).splitlines() if "secret" in l}
             sh("llvm-strip", "--strip-unneeded", libs[2])
             arm += [f"-DSECRET=0x{at['secret']}", f"-DSECRET2=0x{at['secret2']}"]
-        sh(*arm, f"-D{define}", *libs[:needs], f"-Wl,-soname,{name}", "-o", f"{W}/{name}")
+        sh(*arm, *[f"{ROOT}/bench/scene.c"] * (define == "LIB_GAME"), f"-D{define}", *libs[:needs], f"-Wl,-soname,{name}", "-o", f"{W}/{name}")
         libs.append(f"{W}/{name}")
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", ",".join(libs), "-o", f"{W}/game_a64.c").strip())
     P = ["powerpc-linux-gnu-gcc", "-std=gnu11", "-O1", "-ffp-contract=off", "-DNO_ZLIB", f"-I{ROOT}/runtime"]

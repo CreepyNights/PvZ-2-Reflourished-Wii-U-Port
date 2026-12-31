@@ -48,6 +48,8 @@ extern void glGenTextures(int, unsigned *);
 extern void glGetShaderiv(unsigned, unsigned, int *);
 extern const unsigned char *glGetString(unsigned);
 extern int nanosleep(const long *, long *);
+extern void scene_start(void), scene(void);                      /* scene.c: something to see */
+extern int scene_bad;
 /* the sound, as a mixer uses it: three buffers in a queue, and a call for each one that is played */
 typedef int (*const *const *Sl)();
 extern int slCreateEngine(Sl *, unsigned, void *, unsigned, void *, void *);
@@ -122,6 +124,7 @@ static void created(JNIEnv *e, jobject o) {
     unsigned t[2] = { 0, 0 }; int ok = 0;
     glGenTextures(2, t); glGetShaderiv(5, 0x8b81, &ok);
     note("textures", t[0] && t[1] && t[0] != t[1]); note("compiled", ok);
+    scene_start(); note("scene", scene_bad);
     note("sound", sound()); note("interfaces", SL_IID_PLAY != SL_IID_ENGINE && *(long *)SL_IID_PLAY != *(long *)SL_IID_ENGINE);
     __android_log_print(4, "game", "%s", (const char *)glGetString(0x1f02));
 }
@@ -134,6 +137,7 @@ static void changed(JNIEnv *e, jobject o, jint w, jint h) {
 static int pumps, draws, heard;
 static void pump(JNIEnv *e, jobject o) { if (!pumps++) note("first pump", 0); }
 static void draw(JNIEnv *e, jobject o) {
+    scene();
     if (!draws++) {
         note("first draw", pumps);
         jclass c = E FindClass(e, TXN);

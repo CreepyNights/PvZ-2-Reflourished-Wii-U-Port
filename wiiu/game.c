@@ -1,6 +1,7 @@
 /* Starts the game on the console: its files are in the folder pvz2 of the SD card, and what happens is
- * written on the screen and in pvz2.txt. Until there are graphics, the screen only shows that text. */
+ * written in pvz2.txt, and on the screen until the game draws there. */
 #include "game.h"
+#include "gl.h"
 #include "host.h"
 #include "sound.h"
 #include <coreinit/exception.h>
@@ -8,26 +9,27 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <malloc.h>
+#include <proc_ui/procui.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <vpad/input.h>
-#include <whb/log.h>
-#include <whb/log_console.h>
 #include <whb/proc.h>
 #include <whb/sdcard.h>
 
-#define LINES 64
 static char path[200];
 static int writes;
 static OSMutex m;
-static char lines[LINES][100];                                   /* for the screen, which only the main thread touches */
-static unsigned written, shown;
+static char lines[GL_ROWS][GL_COLUMNS + 1];                      /* the last ones, for the screen */
+static unsigned written, drawn = ~0u;
 static void line(const char *s) {
     OSLockMutex(&m);
     FILE *f = writes ? fopen(path, "a") : 0;                     /* closed at once: the next step may hang the console */
     if (f) { fprintf(f, "%s\n", s); fclose(f); }
-    snprintf(lines[written++ % LINES], sizeof lines[0], "%.90s", s);
+    for (size_t n; *s; s += n + (s[n] == '\n')) {
+        n = strcspn(s, "\n");
+        if (n) snprintf(lines[written++ % GL_ROWS], sizeof lines[0], "%.*s", (int)n, s);
+    }
     OSUnlockMutex(&m);
 }
 static void say(const char *fmt, ...) {
@@ -38,17 +40,14 @@ static void say(const char *fmt, ...) {
     va_end(v);
     line(s);
 }
-static void screen(void) {
-    char s[100];
-    int more;
-    do {
-        OSLockMutex(&m);
-        if (written - shown > LINES) shown = written - LINES;
-        if ((more = shown != written)) memcpy(s, lines[shown++ % LINES], sizeof s);
-        OSUnlockMutex(&m);
-        if (more) WHBLogPrint(s);
-    } while (more);
-    WHBLogConsoleDraw();
+static void screen(void) {                                       /* only the main thread draws them */
+    static char rows[GL_ROWS][GL_COLUMNS + 1];
+    if (drawn == written) return;
+    OSLockMutex(&m);
+    const unsigned n = written < GL_ROWS ? written : GL_ROWS, all = written;
+    for (unsigned k = 0; k < n; k++) memcpy(rows[k], lines[(all - n + k) % GL_ROWS], sizeof rows[0]);
+    OSUnlockMutex(&m);
+    if (gl_text(rows, (int)n)) drawn = all;
 }
 static void missing(const char *name) { say("not provided: %s", name); }
 static void state_of_things(void) {
@@ -61,6 +60,7 @@ static struct { const char *what; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
 static void halted(void) {
+    gl_crashed();
     say("the game has stopped: press HOME to leave");
     for (;;) OSSleepTicks(OSMillisecondsToTicks(1000));
 }
@@ -77,6 +77,7 @@ static int report(int n, void *p) {
 }
 static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
+        gl_crashed();
         crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
         OSResumeThread(&reporter);
@@ -95,19 +96,16 @@ static void watch(void) {
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ALIGNMENT, crash_align);
 }
 
-/* Android's games wait here for the screen: 60 frames a second at most, which leaves time for the other threads */
-static void show(void) {
-    static OSTime next;
-    OSTime now = OSGetTime(), one = OSMillisecondsToTicks(1000) / 60;
-    if (next > now && next - now <= one) OSSleepTicks(next - now);
-    else next = now;
-    next += one;
-}
+static int picture(Ctx *c) { (void)c; gl_here(); return 1; }     /* without a GPU it goes on, and draws nothing */
+static uint32_t away(void *p) { (void)p; gl_away(); return 0; }
+static uint32_t back(void *p) { (void)p; gl_back(); drawn = ~0u; return 0; }
 
 static volatile int state;                                       /* 1 started, 2 could not */
 static int starting(int n, void *p) {
-    static const GameHost host = { .width = 1280, .height = 720, .show = show };
-    (void)n; (void)p;
+    static const GameHost host = { .width = 1280, .height = 720, .picture = picture, .show = gl_show };
+    (void)n;
+    if (p && !gl_ready()) say("the graphics cannot start");
+    if (!writes) return 0;
     state = game_start(&host) ? 1 : 2;
     say(state == 1 ? "the game has started" : "the game could not start");
     state_of_things();
@@ -135,8 +133,6 @@ static void input(void) {
 
 int main(void) {
     WHBProcInit();
-
-    WHBLogConsoleInit();
     OSInitMutex(&m);
     int card = WHBMountSdCard();
     snprintf(guest_root, sizeof guest_root, "%s/pvz2", card ? WHBGetSdCardMountPath() : "fs:/vol/nowhere");
@@ -148,11 +144,16 @@ int main(void) {
     host_say = line;
     host_halt = halted;
     watch();
+    OSSetThreadPriority(OSGetCurrentThread(), 15);               /* it does little, and the threads that it shares its core with a lot */
+    int screens = gl_start();
+    if (!screens) say("there are no graphics");
+    ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, away, NULL, 100);
+    ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, back, NULL, 100);
     sound_start();
     static OSThread th;
     uint32_t size = 8u << 20;                                    /* recompiled code uses more stack than the original */
     void *stack = memalign(16, size);
-    int ok = stack && writes && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
+    int ok = stack && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, screens ? (char *)&th : NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
     if (ok) OSResumeThread(&th);
     OSTime since = OSGetTime();
     unsigned before = 0, next = 0;
@@ -172,11 +173,11 @@ int main(void) {
         }
         OSSleepTicks(OSMillisecondsToTicks(16));
     }
+    gl_leave();
     game_stop();
     for (int k = 0; k < 100 && state == 1 && !game_stopped(); k++) OSSleepTicks(OSMillisecondsToTicks(20));
     sound_end();
     if (card) WHBUnmountSdCard();
-    WHBLogConsoleFree();
     WHBProcShutdown();
     return 0;
 }

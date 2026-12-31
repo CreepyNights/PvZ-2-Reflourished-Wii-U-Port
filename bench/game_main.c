@@ -1,7 +1,11 @@
 #include "game.h"
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
-static void say(const char *l) { fprintf(stderr, l[0] == '[' ? "%s\n" : "-- %s\n", l); }
+static void say(const char *l) {                                 /* what the game says as it is, the rest with a mark in every line */
+    if (l[0] == '[') { fprintf(stderr, "%s\n", l); return; }
+    for (const char *e; l; l = *e ? e + 1 : 0) { e = l + strcspn(l, "\n"); fprintf(stderr, "-- %.*s\n", (int)(e - l), l); }
+}
 static void nap(void) { struct timespec t = { 0, 2000000 }, r; nanosleep(&t, &r); }
 static void more(unsigned n) { unsigned to = game_frames() + n; for (int k = 0; k < 5000 && game_frames() < to; k++) nap(); }
 int main(int argc, char **argv) {

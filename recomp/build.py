@@ -5,11 +5,13 @@
   build.py out/pvz2 --jobs 4        fewer at a time, to keep using the computer
 
 It can be stopped and started again: what is already compiled is kept in out/pvz2/obj."""
-import argparse, concurrent.futures as cf, glob, hashlib, os, re, subprocess, sys, threading, time
+import argparse, concurrent.futures as cf, glob, hashlib, io, os, re, subprocess, sys, tarfile, threading, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "gl_none", "sound"]
+RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "sound", "shader_text", "texels"]
 FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
+CAFE = "https://github.com/Exzap/CafeGLSL/releases/download/v1.0.0-rc1/cafeglsl-1.0.0-rc1-wiiu-ppc.tar.xz"   # MIT license
+CAFE_SHA256 = "4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc"
 LIMIT = 50 << 20                                                     # of the 64 MiB that Aroma sets (MochaPayload, max_codesize)
 unix = lambda p: p.replace("\\", "/")                                # what every tool of devkitPro takes, on Windows too
 
@@ -43,6 +45,29 @@ def find():
     return d
 
 
+def cafeglsl():
+    """The folder of CafeGLSL, the compiler of the game's shaders, which goes inside the program. It is fetched once."""
+    to = f"{unix(ROOT)}/build/cafeglsl"
+    if not os.path.isfile(f"{to}/lib/libcafeglsl.a"):
+        print("fetching CafeGLSL...", flush=True)
+        try:
+            with urllib.request.urlopen(CAFE, timeout=60) as r:
+                data = r.read()
+        except OSError as e:
+            sys.exit(f"{CAFE} cannot be fetched: {e}")
+        if hashlib.sha256(data).hexdigest() != CAFE_SHA256:
+            sys.exit("CafeGLSL did not arrive as expected; nothing of it was kept")
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            for m in sorted(t.getmembers(), key=lambda m: m.name.endswith(".a")):       # the library last: it says that all is there
+                name = m.name.split("/", 1)[-1]
+                if m.isfile() and re.fullmatch(r"include/cafeglsl/\w+\.h|lib/libcafeglsl\.a|LICENSE[\w.]*", name):
+                    os.makedirs(os.path.dirname(f"{to}/{name}"), exist_ok=True)
+                    with open(f"{to}/{name}.tmp", "wb") as f:
+                        f.write(t.extractfile(m).read())
+                    os.replace(f"{to}/{name}.tmp", f"{to}/{name}")
+    return to
+
+
 def scripts(d, obj):
     """wut's linker script and specs, changed for more than 32 MiB of code. The linker puts the jumps that reach farther after
     a file's piece of a section; .init and .fini are one function made of pieces, so a jump would land in the middle of it and
@@ -66,7 +91,7 @@ def main():
     src = unix(os.path.abspath(a.folder))
     if not os.path.isfile(f"{src}/tables.c"):
         sys.exit(f"{a.folder}: there is no translation there. First: recomp.py translate <apk> -o {a.folder}")
-    d, gib, cores = find(), memory(), os.cpu_count() or 2
+    d, cafe, gib, cores = find(), cafeglsl(), memory(), os.cpu_count() or 2
     jobs = a.jobs or max(1, min(cores, int((gib or 8) - 2) if (gib or 8) > 3 else 1))
     gcc = f"{d}/devkitPPC/bin/powerpc-eabi-gcc{EXE}"
     env = dict(os.environ, DEVKITPRO=d, DEVKITPPC=f"{d}/devkitPPC")
@@ -83,14 +108,14 @@ def main():
     version = sh(gcc, "--version").splitlines()[0]
     read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
     guest = read(f"{ROOT}/runtime/guest.h")
-    heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h")))
-    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c")) + [f"{src}/tables.c", a.main] + [f"{ROOT}/runtime/{n}.c" for n in RUNTIME]
+    heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h") + glob.glob(f"{ROOT}/wiiu/*.h")))
+    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c"] + [f"{ROOT}/runtime/{n}.c" for n in RUNTIME]
     plan = []
     for u in map(unix, units):
         name, mine = os.path.basename(u), u.startswith(src + "/")
         part = name.startswith("part") and mine
-        cc = [gcc, *FLAGS, f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w", f"-I{unix(ROOT)}/runtime", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
-        h = hashlib.sha256(repr((version, cc[1:-3])).encode() + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
+        cc = [gcc, *FLAGS, f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w", f"-I{unix(ROOT)}/runtime", f"-I{cafe}/include", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
+        h = hashlib.sha256(repr((version, cc[1:-4])).encode() + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
         if name == "tables.c":
             h.update(open(f"{src}/image.bin", "rb").read())
         plan.append((u, cc, f"{obj}/{name[:-2] if mine else 'own_' + name[:-2]}.{h.hexdigest()[:12]}.o", os.path.getsize(u)))
@@ -142,7 +167,7 @@ def main():
     scripts(d, obj)
     try:
         sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "@link.rsp",
-           f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", "-lz", "-lwut", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
+           f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", f"-L{cafe}/lib", "-lcafeglsl", "-lz", "-lwut", "-lstdc++", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
         sizes = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", "-A", f"{out}.elf")
         code = int(re.search(r"^\.text\s+(\d+)", sizes, re.M)[1])
         sh(f"{d}/tools/bin/elf2rpl{EXE}", f"{out}.elf", f"{out}.rpx")

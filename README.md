@@ -4,7 +4,8 @@ Recompilador estático de librerías Android ARM64 a Wii U, pensado como base pa
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
 **Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título en una Wii U. Arranca, el mod lo
-modifica y empieza a cargar sus datos, pero todavía no tiene imagen ni se puede jugar.
+modifica y carga sus datos. Los gráficos (OpenGL ES 2 sobre GX2) están hechos y probados en un emulador con un juego de
+mentira, pero falta verlos con el de verdad en la consola. Todavía no se puede jugar.
 
 ## Por qué hace falta
 
@@ -32,7 +33,8 @@ resultado queda también en `a64bench.txt`, en la raíz de la SD. `a64libc.wuhb`
 las funciones de texto, archivos, fechas, compresión e hilos; su resultado queda en `a64libc.txt`.
 
 Para el juego, la SD llevará `pvz2/sdcard/Android/obb/com.ea.game.pvz2_rfl/` con el `.obb`. Las partidas
-quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt`.
+quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt`. Los shaders del juego se compilan en
+la consola la primera vez y se guardan en `pvz2/shaders.bin`; si lo borras, se vuelven a hacer.
 
 ### Compilar el juego entero
 
@@ -41,6 +43,9 @@ MSys2, `pacman -S --needed wiiu-dev ppc-zlib`:
 
     python recomp/recomp.py translate juego.apk -o out/pvz2
     python recomp/build.py out/pvz2           # out/pvz2/pvz2-reflourished.wuhb
+
+La primera vez, `build.py` descarga [CafeGLSL](https://github.com/Exzap/CafeGLSL) (4 MB) en `build/`, comprobando que es la
+versión esperada.
 
 El juego no cabe en un `.wuhb` de Aroma (64 MiB de código), así que se instala como título. Hace falta Java y
 la copia de las claves de tu consola que Aroma deja en la SD (no la compartas). Primero una prueba pequeña:
@@ -66,6 +71,9 @@ resultado contiene código del juego: es para tu consola, no para compartir.
   102 líneas que escribe son iguales. También comprueba que una librería pueda sustituir una función de otra.
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
+- `python3 bench/scene.py` dibuja en el PC una imagen con 40 pruebas de OpenGL ES 2 (texturas de cada tipo, mezclas,
+  profundidad, dibujar sobre texturas, shaders...), y con una captura del juego de mentira compara cuadro a cuadro. En Cemu
+  salen iguales los 40, salvo la pérdida prevista en las texturas ETC1, que la consola no conoce y se convierten a BC1.
 - `python3 bench/insn.py` compara 1869 formas de instrucción, una a una, con un ARM64 emulado.
 - `python3 bench/blind.py` traduce una librería sin nombres ni tablas que digan dónde empieza cada función, con siete
   casos difíciles, como lo están el motor de sonido y los saltos disfrazados del mod. SQLite, Lua, Opus, Vorbis, Box2D
@@ -100,9 +108,9 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Seguir el arranque en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega: lo último fue el motor de sonido.
-2. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas. De momento `gl_none.c` no dibuja, pero anota en
-   `pvz2.txt` todo lo que el juego pide dibujar.
+1. Seguir el arranque en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega: lo último fue la carga de los datos.
+2. Ver los gráficos con el juego de verdad. `pvz2.txt` anota la primera vez que pide cada cosa, los shaders que no se
+   puedan compilar y cuánto tarda cada imagen.
 3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y
    Java (JNI). La red y los procesos dan error.
@@ -111,6 +119,9 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.
+
+El programa lleva dentro CafeGLSL, de Exzap (licencia MIT, basado en Mesa), que compila los shaders en la consola. Las
+letras de `wiiu/font.h` vienen de [font8x8](https://github.com/dhepper/font8x8), de dominio público.
 
 Si más adelante se reutiliza código del runtime de Reflourished-Darwin, este proyecto deberá
 respetar su licencia (GPLv2).

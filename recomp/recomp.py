@@ -1078,9 +1078,14 @@ def imports(a):
     with zipfile.ZipFile(a.apk) as z:
         libs = {n.split("/")[-1]: Lib(io.BytesIO(z.read(n)), n) for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
     own = {s.name for l in libs.values() for s in l.elf.get_section_by_name(".dynsym").iter_symbols() if s["st_shndx"] != "SHN_UNDEF"}
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "imports.c")) as f:
-        c = f.read()
+    c, d = "", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime")
+    for n in sorted(os.listdir(d)):
+        if n.endswith(".c"):
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                c += f.read()
     ready = set(re.findall(r'\{ "(\w+)", i_', c)) | set(re.findall(r"\bF\((\w+)\)", c)) | {n + x for n in re.findall(r"\bFF\((\w+)\)", c) for x in ("", "f")}
+    ready |= {n + x for n in re.findall(r"\bL\((\w+)\)", c) for x in ("", "_l")} | {f"isw{n}{x}" for n in re.findall(r"\bWC\((\w+)\)", c) for x in ("", "_l")}
+    ready |= set(re.findall(r"\b(?:X_|ZERO|DATA)\((\w+)", c))
     for name, l in sorted(libs.items()):
         if a.member and name not in a.member.split(","):
             continue

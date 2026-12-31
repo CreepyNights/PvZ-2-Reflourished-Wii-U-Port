@@ -1,4 +1,4 @@
-#include "guest.h"
+#include "host.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +46,7 @@ void guest_import(Ctx *c, uint32_t k) {
 }
 
 void guest_missing(void (*say)(const char *name)) {
-    for (uint32_t k = 0; k < guest_import_count; k++) if (!bound[k]) say(guest_imports[k].name);
+    for (uint32_t k = 0; k < guest_import_count; k++) if (!bound[k] && !(guest_imports[k].kind && host_data(guest_imports[k].name))) say(guest_imports[k].name);
 }
 
 void guest_trap(uint32_t va) {
@@ -77,7 +77,8 @@ int guest_load(void) {
     for (uint32_t i = 0; i < guest_reloc_count; i++) {
         uint32_t t = guest_relocs[i].target, k = (t - guest_import_base) / 16;
         int absent = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind == 2 && !bound[k];
-        stu64(guest_base + guest_relocs[i].at, absent ? 0 : GUEST(t));   /* the guest tests optional ones for NULL */
+        uint32_t data = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind == 1 ? host_data(guest_imports[k].name) : 0;
+        stu64(guest_base + guest_relocs[i].at, absent ? 0 : data ? data + (t - guest_import_base) % 16 : GUEST(t));   /* the guest tests optional ones for NULL */
     }
     stack_top = stack + STACK - 64;
     for (uint32_t k = 0; k < guest_init_count; k++) {            /* the library's constructors */

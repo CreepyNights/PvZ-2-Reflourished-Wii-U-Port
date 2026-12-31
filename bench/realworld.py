@@ -66,10 +66,10 @@ def build(name, lib):
     d = os.path.join(W, name)
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", lib, "-o", d).strip())
     open(f"{d}/driver.c", "w").write(DRIVER)
-    src = sorted(glob.glob(f"{d}/part*.c")) + [f"{d}/tables.c", f"{d}/driver.c", f"{ROOT}/runtime/guest.c", f"{ROOT}/runtime/imports.c"]
+    src = sorted(glob.glob(f"{d}/part*.c")) + [f"{d}/tables.c", f"{d}/driver.c", *(f"{ROOT}/runtime/{n}.c" for n in ("guest", "imports", "libc_text", "libc_file", "libc_sys", "libz"))]
     t = time.time()
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
-        objs = list(ex.map(lambda s: (sh("powerpc-linux-gnu-gcc", "-std=gnu11", "-O1", "-w", "-ffp-contract=off", f"-D{name.upper()}",
+        objs = list(ex.map(lambda s: (sh("powerpc-linux-gnu-gcc", "-std=gnu11", "-O1", "-w", "-ffp-contract=off", "-DNO_ZLIB", f"-D{name.upper()}",
                                          f"-I{ROOT}/runtime", "-c", s, "-o", f"{d}/{os.path.basename(s)}.o", cwd=d), f"{d}/{os.path.basename(s)}.o")[1], src))
     sh("powerpc-linux-gnu-gcc", "-static", *objs, "-o", f"{d}/run", "-lm")
     print(f"{name}: compiled in {time.time() - t:.0f} s")

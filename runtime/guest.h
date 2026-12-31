@@ -26,17 +26,21 @@ typedef struct { uint32_t at, target; } GuestReloc;
 extern uint32_t guest_base;                                      /* where the library's image is loaded */
 #define GUEST(va) ((uint64_t)(uint32_t)(guest_base + (va)))
 void guest_trap(uint32_t va) __attribute__((noreturn));
+extern void (*host_say)(const char *line);                       /* where messages go: standard error unless changed */
+void host_sayf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void guest_stop(const char *why) __attribute__((noreturn));
 typedef struct { const char *name; void (*stub)(Ctx *); int kind; } GuestImport;   /* 0 code, 1 data, 2 optional */
 void guest_import(Ctx *c, uint32_t k);                           /* the host's version of import k */
 void (*guest_find_import(const char *name))(Ctx *);              /* runtime/imports.c */
 extern const uint32_t guest_image_size;
-extern void (**guest_table)(Ctx *);                              /* one slot per guest instruction */
+#define HOST_FNS 1024
+extern void (**guest_table)(Ctx *);                              /* one slot per guest instruction, and HOST_FNS more */
+uint32_t guest_export(void (*fn)(Ctx *));                        /* a guest address that calls fn */
+void guest_call_other(Ctx *c, uint32_t va);                      /* an address without a function of its own */
 static inline void guest_call(Ctx *c, uint32_t addr) {           /* call through a function pointer */
     uint32_t va = addr - guest_base;
-    void (*fn)(Ctx *) = va < guest_image_size && !(va & 3) ? guest_table[va >> 2] : 0;
-    if (!fn) guest_trap(va);
-    fn(c);
+    void (*fn)(Ctx *) = va < guest_image_size + 4 * HOST_FNS && !(va & 3) ? guest_table[va >> 2] : 0;
+    if (fn) fn(c); else guest_call_other(c, va);
 }
 
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -73,6 +77,22 @@ static inline double   bits2f64(uint64_t v) { double f; memcpy(&f, &v, 8); retur
 static inline uint32_t f2bits32(float f)  { volatile union { uint32_t u; float f; } t; t.f = f; return t.u; }
 static inline uint64_t f2bits64(double f) { uint64_t v; memcpy(&v, &f, 8); return v; }
 static inline float  ldf32(uint32_t a) { return bits2f32(ldu32(a)); }
+static inline float half_to_float(uint32_t h) {
+    uint32_t s = (h & 0x8000) << 16, e = h >> 10 & 31, m = h & 1023;
+    if (e == 31) return bits2f32(s | 0x7f800000u | m << 13 | (m ? 0x400000u : 0));
+    if (e) return bits2f32(s | (e + 112) << 23 | m << 13);
+    float v = (float)m * 0x1p-24f;
+    return s ? -v : v;
+}
+static inline uint32_t float_to_half(float f) {                  /* to nearest, ties to even */
+    uint32_t v = f2bits32(f), s = v >> 16 & 0x8000, a = v & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7e00 | (a >> 13 & 0x1ff);
+    if (a >= 0x477ff000u) return s | 0x7c00;
+    if (a >= 0x38800000u) { a += 0xfff + (a >> 13 & 1); return s | ((a - 0x38000000u) >> 13); }
+    uint32_t e = a >> 23, m = (a & 0x7fffffu) | 0x800000u, n = 126 - e;
+    if (e < 102) return s;
+    return s | ((m >> n) + ((m & ((1u << n) - 1)) + (m >> n & 1) > 1u << (n - 1)));
+}
 static inline double ldf64(uint32_t a) { return bits2f64(ldu64(a)); }
 static inline void stf32(uint32_t a, float v)  { stu32(a, f2bits32(v)); }
 static inline void stf64(uint32_t a, double v) { stu64(a, f2bits64(v)); }
@@ -223,9 +243,17 @@ extern const uint32_t guest_reloc_count, guest_fn_count;
 extern const uint8_t guest_image[];
 extern const GuestReloc guest_relocs[];
 extern const GuestFn guest_fns[];
+extern uint8_t guest_hooks[65536];                               /* by bits 2 to 17 of a function's address */
+int guest_hooked(Ctx *c, uint32_t va);                           /* 1: another function has run in its place */
+uint32_t guest_hook(uint32_t site, uint32_t replacement);        /* both guest addresses; gives one for the original */
+uint64_t guest_ticks(void);
+int guest_place(void);                                           /* load and link; 0: not enough memory */
+int guest_construct(const char *lib);                            /* run its constructors, once; NULL: all that have not run */
 int guest_load(void);                                            /* 0: not enough memory */
 void guest_missing(void (*say)(const char *name));               /* the imports nobody provides */
 uint32_t guest_alloc(uint32_t size);                             /* zeroed, 16-byte aligned */
 uint32_t guest_symbol(const GuestLib *lib, const char *name);      /* its address, or 0; lib NULL: in any */
+uint64_t guest_apply(Ctx *c, uint32_t f, int nargs, const uint64_t *args);   /* from a host function; at most 8 arguments */
+void guest_first(Ctx *c);                                        /* for calls from the host's first thread */
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args);
 #endif

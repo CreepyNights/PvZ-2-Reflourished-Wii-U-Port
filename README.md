@@ -19,7 +19,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
     python3 recomp/recomp.py imports juego.apk # lo que el juego pide a Android y aún falta
     python3 recomp/recomp.py translate juego.apk -o out/pvz2
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
-    make wiiu                                  # build/a64bench.wuhb y a64libc.wuhb (necesita Docker)
+    make wiiu                                  # build/a64bench.wuhb, a64libc.wuhb y a64game.wuhb (necesita Docker)
 
 **No subas la carpeta `out/` a ningún sitio:** sale del código del juego, que no es nuestro. El
 `.gitignore` ya la excluye.
@@ -30,6 +30,9 @@ En la consola (Aroma): copia `a64bench.wuhb` a `sd:/wiiu/apps/`, ábrelo y esper
 resultado queda también en `a64bench.txt`, en la raíz de la SD. `a64libc.wuhb` funciona igual y prueba
 las funciones de texto, archivos, fechas, compresión e hilos; su resultado queda en `a64libc.txt`.
 
+Para el juego, la SD llevará `pvz2/sdcard/Android/obb/com.ea.game.pvz2_rfl/` con el `.obb`. Las partidas
+quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt`.
+
 ## Medido
 
 - Los seis kernels dan el mismo resultado que el código nativo en PowerPC big-endian emulado.
@@ -39,7 +42,11 @@ las funciones de texto, archivos, fechas, compresión e hilos; su resultado qued
   Brotli) dibujan 584 letras y abren imágenes PNG buenas y dañadas.
 - `python3 bench/libctest.py` ejecuta el mismo programa ARM64 con la libc y los hilos de Linux y con los de
   `runtime/`: las 919 líneas que escribe son iguales.
-- `python3 bench/insn.py` compara 1491 formas de instrucción, una a una, con un ARM64 emulado.
+- `python3 bench/jnitest.py` ejecuta el mismo código nativo en un Java de verdad y sobre `runtime/jni.c`: las
+  102 líneas que escribe son iguales. También comprueba que una librería pueda sustituir una función de otra.
+- `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
+  mediante `runtime/game.c`.
+- `python3 bench/insn.py` compara 1501 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
   96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con
@@ -68,11 +75,11 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 1. Enlazar una librería tan grande: los saltos de PowerPC alcanzan 32 MiB.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
-4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos y `setjmp`. Faltan sonido,
-   gráficos y JNI. La red y los procesos responden siempre con un error.
+4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp` y Java (JNI). Los
+   gráficos (`gl_none.c`) no dibujan y el sonido dice que no existe. La red y los procesos dan error.
 5. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
-6. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.
-7. Los hooks del mod sobre el código recompilado.
+6. Audio (OpenSL ES sobre AX), teclado y botones del GamePad (el táctil y B ya llegan al juego).
+7. Probar los hooks del mod con el mod real: las funciones sustituidas funcionan en `bench/jnitest.py`.
 8. Excepciones de C++: buscan en la pila del ARM64, que el código traducido no guarda igual. Sin probar.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a

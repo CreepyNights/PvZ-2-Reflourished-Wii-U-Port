@@ -22,11 +22,12 @@ static void say(const char *fmt, ...) {
     va_start(v, fmt);
     vsnprintf(s, sizeof s, fmt, v);
     va_end(v);
-    if (out) { fprintf(out, "%s\n", s); fflush(out); }
+    if (out) { fprintf(out, "%s\n", s); fflush(out); fsync(fileno(out)); }
     s[90] = 0;                                                   /* the screen is narrower than the file */
     WHBLogPrint(s);
     WHBLogConsoleDraw();
 }
+static void line(const char *s) { say("%s", s); }
 static void missing(const char *name) { say("no import: %s", name); }
 
 static void compare(const char *got, const char *want, const char *end) {
@@ -59,6 +60,7 @@ static void run(const char *sd) {
     say("a64libc: Android's C library and threads on the Wii U");
     do snprintf(guest_root, sizeof guest_root, "%s/a64libc-%d", sd, k++); while (k < 100 && !stat(guest_root, &st));
     if (mkdir(guest_root, 0777)) { say("cannot make a folder on the SD card"); return; }
+    host_say = line;
     if (!guest_load()) { say("not enough memory"); return; }
     guest_missing(missing);
     say("running...");

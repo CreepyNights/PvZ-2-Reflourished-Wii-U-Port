@@ -120,7 +120,7 @@ I(localeconv) {
 }
 
 /* ---- log */
-static void say(const char *tag, const char *text) { fprintf(stderr, "[%s] %s\n", tag, text); }
+static void say(const char *tag, const char *text) { host_sayf("[%s] %s", tag, text); }
 I(__android_log_print) { Args a = args_call(c, 3); uint32_t n; char *s = host_format(X(2), 0, &a, &n); say(X(1) ? S(1) : "", s ? s : ""); free(s); RETI(1); }
 I(__android_log_write) { say(X(1) ? S(1) : "", S(2)); RETI(1); }
 I(syslog) { Args a = args_call(c, 2); uint32_t n; char *s = host_format(X(1), 0, &a, &n); say("syslog", s ? s : ""); free(s); }
@@ -129,7 +129,7 @@ I(android_set_abort_message) { if (X(0)) say("abort", S(0)); }
 /* ---- the system */
 I(exit) { exit((int)X(0)); }
 I(_exit) { fflush(0); _exit((int)X(0)); }
-I(raise) { fprintf(stderr, "signal %u\n", (unsigned)X(0)); guest_stop("raise"); }
+I(raise) { host_sayf("signal %u", (unsigned)X(0)); guest_stop("raise"); }
 I(getpid) { RETI(1000); }
 I(getppid) { RETI(1); }
 I(sysconf) {                                                         /* Android's numbers */
@@ -162,7 +162,7 @@ I(rand) { dice = dice * 6364136223846793005ull + 1; RETI(dice >> 33); }   /* 0 t
 I(syscall) {
     if (X(0) == 178) { RETI(thread_id(c)); return; }                 /* gettid */
     if (X(0) == 98 && guest_futex(c)) return;
-    fprintf(stderr, "syscall %u refused\n", (unsigned)X(0));
+    host_sayf("syscall %u refused", (unsigned)X(0));
     host_errno_linux(38); RETL(-1);
 }
 I(prctl) { RETI(0); }
@@ -180,12 +180,12 @@ I(dlopen) {
     const char *n = X(0) ? S(0) : 0, *b = n ? strrchr(n, '/') : 0;
     if (!n) { RET(1); return; }
     for (uint32_t k = 0; k < guest_lib_count; k++) if (!strcmp(guest_libs[k].name, b ? b + 1 : n)) { RETP(&guest_libs[k]); return; }
-    fprintf(stderr, "dlopen %s: not here\n", n);
+    host_sayf("dlopen %s: not here", n);
     RET(0);
 }
 I(dlsym) {
     uint32_t h = X(0), a = guest_symbol(h >= ADDR(guest_libs) && h < ADDR(guest_libs + guest_lib_count) ? PTR(const GuestLib, h) : 0, S(1));
-    if (!a) fprintf(stderr, "dlsym %s: not here\n", S(1));
+    if (!a) host_sayf("dlsym %s: not here", S(1));
     RET(a);
 }
 I(dl_iterate_phdr) {                                             /* struct: address 0, name 8, program headers 16, how many 24 */

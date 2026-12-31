@@ -1,13 +1,26 @@
 #include "host.h"
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define STACK (1u << 20)
 uint32_t guest_base;
 void (**guest_table)(Ctx *);
 static uint32_t stack_top, tls;
 static void (**bound)(Ctx *);
+
+static void say_error(const char *l) { fprintf(stderr, "%s\n", l); }
+void (*host_say)(const char *) = say_error;
+void host_sayf(const char *fmt, ...) {
+    char s[600];
+    va_list v;
+    va_start(v, fmt);
+    vsnprintf(s, sizeof s, fmt, v);
+    va_end(v);
+    host_say(s);
+}
 
 float g_sqrtf(float v) { return sqrtf(v); }
 double g_sqrt(double v) { return sqrt(v); }
@@ -44,7 +57,7 @@ int stx64(uint32_t a, uint64_t want, uint64_t v) {
 }
 
 void guest_stop(const char *why) {
-    fprintf(stderr, "guest stopped: %s\n", why);
+    host_sayf("guest stopped: %s", why);
     abort();
 }
 
@@ -54,11 +67,62 @@ void guest_import(Ctx *c, uint32_t k) {
 }
 
 void guest_missing(void (*say)(const char *name)) {
-    for (uint32_t k = 0; k < guest_import_count; k++) if (!bound[k] && !(guest_imports[k].kind && host_data(guest_imports[k].name))) say(guest_imports[k].name);
+    for (uint32_t k = 0; k < guest_import_count; k++) if (!bound[k] && !host_data(guest_imports[k].name)) say(guest_imports[k].name);
+}
+
+/* ---- functions of ours that the guest can call, after the image and its imports */
+static uint32_t exported;
+uint32_t guest_export(void (*fn)(Ctx *)) {
+    uint32_t at = guest_image_size >> 2, k = 0;
+    while (k < exported && guest_table[at + k] != fn) k++;
+    if (k == HOST_FNS) guest_stop("too many exported functions");
+    guest_table[at + k] = fn;
+    if (k == exported) exported++;
+    return guest_base + 4 * (at + k);
+}
+
+/* ---- replaced functions. The mod does this by writing a jump over their code; here each function that
+ * could be replaced looks at a byte first. The original stays callable through an address of its own. */
+#define HOOKS 1024
+#define SKIP_AT 148                                              /* in the thread's block: the function not to replace once */
+#define ORIGINALS (guest_image_size + 4 * HOST_FNS)
+uint8_t guest_hooks[65536];
+static struct { uint32_t va, to; } hooks[HOOKS];
+static uint32_t hook_count;
+uint32_t guest_hook(uint32_t site, uint32_t to) {
+    uint32_t va = site - guest_base, k = 0;
+    if (va >= guest_image_size || va & 3 || !guest_table[va >> 2]) { host_sayf("hook at %#x: no function starts there", (unsigned)va); return 0; }
+    while (k < hook_count && hooks[k].va != va) k++;
+    if (k == HOOKS) guest_stop("too many replaced functions");
+    hooks[k].va = va; hooks[k].to = to;
+    if (k == hook_count) hook_count++;
+    guest_hooks[va >> 2 & 0xffff] = 1;
+    return guest_base + ORIGINALS + 4 * k;
+}
+int guest_hooked(Ctx *c, uint32_t va) {
+    uint32_t *skip = PTR(uint32_t, (uint32_t)c->tls + SKIP_AT);
+    for (uint32_t k = 0; k < hook_count; k++) if (hooks[k].va == va) {
+        if (*skip == va) { *skip = 0; return 0; }
+        guest_call(c, hooks[k].to);
+        return 1;
+    }
+    return 0;
+}
+void guest_call_other(Ctx *c, uint32_t va) {
+    uint32_t k = (va - ORIGINALS) / 4;
+    if (va < ORIGINALS || va & 3 || k >= hook_count) guest_trap(va);
+    *PTR(uint32_t, (uint32_t)c->tls + SKIP_AT) = hooks[k].va;
+    guest_table[hooks[k].va >> 2](c);
+}
+
+uint64_t guest_ticks(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint32_t)t.tv_nsec;
 }
 
 void guest_trap(uint32_t va) {
-    fprintf(stderr, "guest trap at %#x\n", (unsigned)va);
+    host_sayf("guest trap at %#x", (unsigned)va);
     abort();
 }
 
@@ -67,9 +131,9 @@ uint32_t guest_alloc(uint32_t size) {
     return p ? ((uint32_t)(uintptr_t)p + 15) & ~15u : 0;
 }
 
-int guest_load(void) {
-    uint8_t *p = calloc(1, guest_image_size + 4096);
-    guest_table = calloc(guest_image_size / 4 + 1, sizeof *guest_table);
+int guest_place(void) {
+    uint8_t *p = calloc(1, guest_image_size + 4 * (HOST_FNS + HOOKS) + 4096);
+    guest_table = calloc(guest_image_size / 4 + HOST_FNS, sizeof *guest_table);
     uint32_t stack = guest_alloc(STACK);
     tls = guest_alloc(256);                                      /* the stack protector reads tls + 40 */
     if (!p || !guest_table || !stack || !tls) return 0;
@@ -86,19 +150,43 @@ int guest_load(void) {
     for (uint32_t i = 0; i < guest_reloc_count; i++) {
         uint32_t t = guest_relocs[i].target, k = (t - guest_import_base) / 16;
         int absent = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind == 2 && !bound[k];
-        uint32_t data = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind == 1 ? host_data(guest_imports[k].name) : 0;
+        uint32_t data = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind != 2 && !bound[k] ? host_data(guest_imports[k].name) : 0;
         stu64(guest_base + guest_relocs[i].at, absent ? 0 : data ? data + (t - guest_import_base) % 16 : GUEST(t));   /* the guest tests optional ones for NULL */
     }
     stack_top = stack + STACK - 64;
-    for (const GuestLib *l = guest_libs; l < guest_libs + guest_lib_count; l++) for (uint32_t k = 0; k < l->init_count; k++) {   /* constructors */
-        uint32_t f = ldu32(guest_base + l->init_at + 8 * k);
-        Ctx c;
-        memset(&c, 0, sizeof c);
-        c.x[31] = stack_top;
-        c.tls = tls;
-        if (f && f != 0xffffffffu) guest_call(&c, f);
-    }
     return 1;
+}
+
+int guest_construct(const char *lib) {
+    static uint8_t done[64];
+    int found = 0;
+    for (const GuestLib *l = guest_libs; l < guest_libs + guest_lib_count; l++) if (!lib || !strcmp(lib, l->name)) {
+        found = 1;
+        if (done[l - guest_libs]) continue;
+        done[l - guest_libs] = 1;
+        for (uint32_t k = 0; k < l->init_count; k++) {
+            uint32_t f = ldu32(guest_base + l->init_at + 8 * k);
+            Ctx c;
+            guest_first(&c);
+            if (f && f != 0xffffffffu) guest_call(&c, f);
+        }
+    }
+    return found;
+}
+int guest_load(void) { return guest_place() && (guest_construct(0) || 1); }
+
+void guest_first(Ctx *c) {
+    memset(c, 0, sizeof *c);
+    c->x[31] = stack_top;
+    c->tls = tls;
+}
+uint64_t guest_apply(Ctx *c, uint32_t f, int n, const uint64_t *args) {
+    Ctx d;
+    memset(&d, 0, sizeof d);
+    for (int k = 0; k < n; k++) d.x[k] = args[k];
+    d.x[31] = c->x[31]; d.tls = c->tls;
+    guest_call(&d, f);
+    return d.x[0];
 }
 
 uint32_t guest_symbol(const GuestLib *l, const char *name) {
@@ -111,11 +199,7 @@ uint32_t guest_symbol(const GuestLib *l, const char *name) {
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args) {
     uint32_t f = guest_symbol(0, name);
     Ctx c;
-    if (!f) { fprintf(stderr, "no guest function %s\n", name); abort(); }
-    memset(&c, 0, sizeof c);
-    for (int k = 0; k < nargs; k++) c.x[k] = args[k];
-    c.x[31] = stack_top;
-    c.tls = tls;
-    guest_call(&c, f);
-    return c.x[0];
+    if (!f) { host_sayf("no guest function %s", name); abort(); }
+    guest_first(&c);
+    return guest_apply(&c, f, nargs, args);
 }

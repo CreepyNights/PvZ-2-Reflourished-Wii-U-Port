@@ -259,6 +259,8 @@ class Vec:
             half = cnt // 2 if two else 0
             wide = self.arr(1)[1]
             if base == "fcvtn":
+                if b == 16:
+                    return self.out(d, [f"{self.T(16, half + j)} = (uint16_t)float_to_half({S(1, j, 'f')});" for j in range(wide)], two)
                 if b != 32:
                     raise fail
                 return self.out(d, [f"{self.T(32, half + j, 'f')} = (float){S(1, j, 'f')};" for j in range(wide)], two)
@@ -268,6 +270,8 @@ class Vec:
             return self.out(d, [f"{self.T(b, half + j)} = ({U}){f.format(u=S(1, j), s=S(1, j, 's'))};" for j in range(wide)], two)
         if base == "fcvtl":
             c1 = self.arr(1)
+            if c1[2] == 16:
+                return self.out(d, [f"{self.T(32, j, 'f')} = half_to_float({S(1, j + (4 if two else 0))});" for j in range(4)])
             if c1[2] != 32:
                 raise fail
             return self.out(d, [f"{self.T(64, j, 'f')} = {S(1, j + (2 if two else 0), 'f')};" for j in range(2)])

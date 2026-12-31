@@ -1,5 +1,5 @@
 # make test    translate the kernels and compare them with native code, on a big-endian PowerPC (QEMU)
-# make wiiu    build/a64bench.wuhb and build/a64libc.wuhb, for the console (inside the devkitpro/devkitppc container)
+# make wiiu    build/a64bench.wuhb, build/a64libc.wuhb and build/a64game.wuhb, for the console (inside the devkitpro/devkitppc container)
 GUEST := clang --target=aarch64-linux-android21 -ffreestanding -O2 -ffp-contract=off -fno-vectorize \
          -fno-slp-vectorize -fPIC -fvisibility=hidden -nostdlib -shared -fuse-ld=lld -Wl,-z,max-page-size=4096
 OPT   := -std=gnu11 -O2 -ffp-contract=off -fno-tree-vectorize -Iruntime -Ibench
@@ -27,7 +27,10 @@ count: build/test-ppc
 build/libc/expected.txt: bench/libc_guest.c bench/libctest.py recomp/recomp.py recomp/neon.py
 	python3 bench/libctest.py
 
-wiiu: build/kernels_a64.c build/libc/expected.txt
+build/game/game_a64.c: bench/game_guest.c bench/gametest.py recomp/recomp.py recomp/neon.py $(wildcard runtime/*)
+	python3 bench/gametest.py
+
+wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c
 	docker run --rm -v $(CURDIR):/src -w /src $(IMAGE) make -C wiiu
 
 # every check: about two minutes on four cores
@@ -36,5 +39,7 @@ check: test
 	python3 bench/fuzz.py 100
 	python3 bench/realworld.py
 	python3 bench/libctest.py
+	python3 bench/jnitest.py
+	python3 bench/gametest.py
 
 .PHONY: all test check count wiiu

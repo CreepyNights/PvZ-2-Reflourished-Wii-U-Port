@@ -37,7 +37,9 @@ LOADS = {"ldr": None, "ldur": None, "ldrb": "u8", "ldurb": "u8", "ldrh": "u16", 
          "ldar": None, "ldarb": "u8", "ldarh": "u16", "ldapr": None, "ldaprb": "u8", "ldaprh": "u16"}
 STORES = {"str": None, "stur": None, "strb": "u8", "sturb": "u8", "strh": "u16", "sturh": "u16",
           "stlr": None, "stlrb": "u8", "stlrh": "u16"}
-NOPS = {"nop", "bti", "paciasp", "autiasp", "hint", "prfm", "prfum"}
+NOPS = {"nop", "bti", "paciasp", "autiasp", "hint", "prfm", "prfum", "pacibsp", "autibsp", "pacia1716", "pacib1716", "autia1716", "autib1716", "xpaclri",
+        "ic", "dc"}                                                  # there is no code to keep out of the cache
+HOOKERS = {"A64HookFunction", "A64HookFunctionV"}                    # they overwrite ARM64 code: the runtime has its own
 FP2 = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
 VECTOR_ONLY = {"fabd", "faddp", "addp", "cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmlt", "cmle", "cmtst", "shl", "ushr", "sshr",
                "usra", "ssra", "ushl", "sshl", "fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle", "fmaxnmp", "fminnmp", "fmaxp", "fminp"}
@@ -146,6 +148,9 @@ class Lib:
     def link(self, find):
         self.relocs = self.read_relocs(find)
         self.plt = self.read_plt()
+        ours = {self.exports[n][0]: find(n, 0) for n in HOOKERS if n in self.exports}
+        self.plt.update({k: ours.get(t, t) for k, t in self.plt.items()} | ours)
+        self.relocs = [(a, ours.get(v, v)) for a, v in self.relocs]
 
     def read_relocs(self, find):
         """[(address, value)]; find(name, kind) gives the address of what this library does not define"""
@@ -267,7 +272,7 @@ class Program:
 
             def find(name, kind, near=near[1:]):
                 for x in near:
-                    if name in x.exports:
+                    if name in x.exports and name not in HOOKERS:
                         return x.exports[name][0]
                 if (name, kind) not in index:
                     index[name, kind] = len(self.imports)
@@ -279,6 +284,7 @@ class Program:
         self.segs, self.code, self.relocs = ([x for l in libs for x in getattr(l, k)] for k in ("segs", "code", "relocs"))
         self.odd_relocs = sum((l.odd_relocs for l in libs), collections.Counter())
         for l in libs:
+            l.hookable = any(HOOKERS & x.exports.keys() for x in libs) and not HOOKERS & l.exports.keys() and l.soname != "libc++_shared.so"
             l.imports, l.callee, l.import_name = self.imports, self.callee, self.import_name
 
     def read(self, va, n):
@@ -289,6 +295,9 @@ class Program:
 
     def in_code(self, va):
         return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
+
+    def can_hook(self, va):
+        return any(l.hookable and l.at <= va < l.image_end for l in self.libs)
 
     def callee(self, t):
         """(C function, address still to be translated or None) for a direct call to t"""
@@ -379,7 +388,7 @@ class Fn:
                     limit = c.operands[1].imm + 1
                     break
             out = []
-            for n in range(limit or 0):
+            for n in range(limit or 4096):                           # no limit in sight: every entry that fits, which only adds cases
                 try:
                     t = base + (int.from_bytes(self.lib.read(table + n * size, size), "little", signed=signed) << shift)
                 except ValueError:
@@ -387,7 +396,7 @@ class Fn:
                 if not self.va <= t < self.end or t & 3:
                     break
                 out.append(t)
-            if limit and len(out) == limit:                          # else not the table it seemed: stay safe
+            if out and len(out) == (limit or len(out)):                          # else not the table it seemed: stay safe
                 return sorted(set(out))
         return "?"
 
@@ -595,9 +604,17 @@ class Fn:
             return "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
         if m == "clrex":
             return "ex_a = 0;"
+        if m == "msr" and i.op_str.startswith("fpsr"):              # nobody reads the exceptions
+            return ";"
         if m == "mrs":
-            if i.op_str.endswith("fpcr"):                            # round to nearest; changing it (msr) is not known
+            if i.op_str.endswith(("fpcr", "fpsr")):                  # round to nearest, no exceptions; changing them (msr) is not known
                 return self.wr(i, o[0].reg, "0")
+            if i.op_str.endswith("ctr_el0"):                         # cache lines of 64 bytes
+                return self.wr(i, o[0].reg, "0x84448004u")
+            if i.op_str.endswith("cntvct_el0"):                      # a clock, in nanoseconds
+                return self.wr(i, o[0].reg, "guest_ticks()")
+            if i.op_str.endswith("cntfrq_el0"):
+                return self.wr(i, o[0].reg, "1000000000u")
             if not i.op_str.endswith("tpidr_el0"):
                 raise Unsupported(f"{m} {i.op_str}")
             return self.wr(i, o[0].reg, "c->tls")
@@ -661,6 +678,17 @@ class Fn:
         if m == "movi" and not o[0].vas:
             v = o[1].imm & (2**64 - 1)
             return self.wr(i, o[0].reg, "0" if v == 0 else f"bits2f64({v:#x}ull)")
+        if m == "fcvt" and "h" in (i.op_str[0], i.op_str.split(", ")[1][0]):          # half precision
+            (_, d, dw), (_, n, nw) = self.reg(i, o[0].reg), self.reg(i, o[1].reg)
+            if nw == 64:                                             # rounding twice would not be the same
+                raise Unsupported(f"{m} {i.op_str}")
+            for r, z in ((d, dw), (n, nw)):
+                if z == 16:
+                    self.fkind.setdefault(r, set()).add(128)
+            if nw == 16:
+                return self.wr(i, o[0].reg, f"half_to_float((uint16_t)f{n}.q[0])")
+            self.written.add(("f", d))
+            return f"{{ uint32_t h_ = float_to_half({self.rd(i, o[1].reg)}); f{d}.q[0] = h_; f{d}.q[1] = 0; }}"
         if any(x.type == OP_REG and (x.vas or i.reg_name(x.reg)[0] in "vbhq") for x in o) or m in VECTOR_ONLY or \
                 (m in ("add", "sub", "neg", "abs") and i.reg_name(o[0].reg)[0] == "d") or \
                 (m in ("scvtf", "ucvtf", "fcvtzs", "fcvtzu") and all(i.reg_name(x.reg)[0] in "sd" for x in o[:2])):
@@ -957,6 +985,8 @@ class Fn:
         if has_br:
             dec.append("uint32_t t_br;")
         out = [f"void fn_{self.va:x}(Ctx *c) {{ /* {self.lib.names.get(self.va, '')} */"]
+        if self.lib.can_hook(self.va):                               # one byte tells most functions that nobody replaced them
+            out.append(f"  if (__builtin_expect(guest_hooks[{(self.va >> 2) & 0xffff:#x}], 0) && guest_hooked(c, {self.va:#x}u)) return;")
         out += ["  " + d for d in dec] + [self.views(b) for b in body]
         out.append(f"  guest_trap({self.end:#x}u);")
         if has_br:
@@ -1127,6 +1157,9 @@ def translate(a):
             used = sorted(set(re.findall(r"\b((?:fn|imp)_[0-9a-f]+)\(", text)))
             put(f"part{parts:03}.c", head + "".join(f"void {u}(Ctx *c);\n" for u in used) + "\n" + text)
             parts += 1
+        for n in os.listdir(a.o):                                    # parts left by an earlier, longer translation would be linked too
+            if re.fullmatch(r"part\d{3,}\.c", n) and int(n[4:-2]) >= parts:
+                os.remove(os.path.join(a.o, n))
         where = f"{a.o}{os.sep}: {parts} parts"
     else:
         with open(a.o, "w") as o:
@@ -1221,6 +1254,7 @@ def imports(a):
         if a.member and name not in a.member.split(","):
             continue
         need = sorted({n for n, _ in l.imports} - own)
+        ready |= {n for n in need if n.startswith("SL_IID_")}
         print(f"\n{name}: {len(need)} from Android, {len(set(need) & ready)} ready; relocations not handled: {dict(l.odd_relocs) or 'none'}")
         print(" ".join(n for n in need if n not in ready))
 

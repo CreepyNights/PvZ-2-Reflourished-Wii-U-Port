@@ -102,6 +102,9 @@ I(longjmp) {
     __builtin_longjmp(PTR(void *, j), 1);
 }
 I(setjmp) { (void)c; guest_stop("setjmp through a pointer or a jump"); }
+/* int A64HookFunction(function, replacement, &original), void *A64HookFunctionV(function, replacement, room, size) */
+I(A64HookFunction) { uint32_t to = X(2), at = guest_hook(X(0), X(1)); if (to && at) stu64(to, at); RET(at != 0); }
+I(A64HookFunctionV) { RET(guest_hook(X(0), X(1))); }
 I(abort) { (void)c; guest_stop("the guest called abort"); }
 I(stack_chk) { (void)c; guest_stop("the guest's stack was overwritten"); }
 I(zero) { RET(0); }
@@ -116,6 +119,7 @@ static const HostFn table[] = {
     F(modf), F(modff), F(lroundf), F(sincosf),
     F(longjmp), { "_longjmp", i_longjmp }, { "siglongjmp", i_longjmp }, { "__longjmp_chk", i_longjmp },
     F(setjmp), { "_setjmp", i_setjmp }, { "sigsetjmp", i_setjmp }, { "__sigsetjmp", i_setjmp },
+    F(A64HookFunction), F(A64HookFunctionV),
     F(abort), { "__stack_chk_fail", i_stack_chk }, { "__cxa_finalize", i_zero }, { "__cxa_atexit", i_zero },
 };
 
@@ -125,7 +129,7 @@ const unsigned host_core_count = sizeof table / sizeof *table;
 void (*guest_find_import(const char *name))(Ctx *) {
     const struct { const HostFn *t; unsigned n; } all[] = {
         { host_core, host_core_count }, { host_text, host_text_count }, { host_file, host_file_count },
-        { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
+        { &host_gl_count ? host_gl : 0, &host_gl_count ? host_gl_count : 0 }, { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
     for (unsigned a = 0; a < sizeof all / sizeof *all; a++)
         for (unsigned k = 0; k < all[a].n; k++) if (!strcmp(all[a].t[k].name, name)) return all[a].t[k].fn;
     return 0;

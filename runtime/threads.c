@@ -143,18 +143,21 @@ typedef struct Thread {
     void *host_stack;
     Host host;
 } Thread;
-static Lock big, files_lock;
+static Lock big, files_lock, java;
 static Thread *threads, *dead, first;                            /* the living, and those to be freed */
 static struct { int used; uint32_t dtor; } keys[KEYS];
 static uint32_t next_id = 1001;
 
 void host_lock(void) { lock_on(&files_lock); }
 void host_unlock(void) { lock_off(&files_lock); }
+void java_lock(void) { lock_on(&java); }
+void java_unlock(void) { lock_off(&java); }
+void jni_thread_end(uint32_t tls) __attribute__((weak));         /* only programs that use Java have it */
 #define ME(c) PTR(Thread, *WORD((uint32_t)(c)->tls + THREAD_AT))
 uint32_t thread_id(Ctx *c) { return ME(c)->id; }
 
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size) {
-    lock_init(&big); lock_init(&files_lock);
+    lock_init(&big); lock_init(&files_lock); lock_init(&java);
     for (int k = 0; k < BUCKETS; k++) lock_init(&buckets[k].l);
     first.tls = tls; first.stack = stack; first.stack_size = size; first.id = 1000;
     *WORD(tls + THREAD_AT) = ADDR(&first);
@@ -166,6 +169,7 @@ void threads_init(uint32_t tls, uint32_t stack, uint32_t size) {
 }
 
 static void thread_free(Thread *t) {
+    if (jni_thread_end && t->tls) jni_thread_end(t->tls);
     guest_unblock(t->tls);
     if (t->own_stack) guest_unblock(t->stack);
     free(t->host_stack);

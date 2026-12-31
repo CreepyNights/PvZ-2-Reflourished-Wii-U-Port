@@ -17,6 +17,8 @@
 #define FF(name) F(name), F(name##f)
 typedef struct { const char *name; void (*fn)(Ctx *); } HostFn;
 extern const HostFn *const host_core, host_text[], host_file[], host_sys[], host_zlib[], host_threads[];
+extern const HostFn host_gl[] __attribute__((weak));             /* only in programs that draw */
+extern const unsigned host_gl_count __attribute__((weak));
 extern const unsigned host_core_count, host_text_count, host_file_count, host_sys_count, host_zlib_count, host_threads_count;
 
 uint32_t guest_block(uint32_t size, uint32_t align);             /* the guest's malloc and free */
@@ -51,5 +53,6 @@ void threads_report(void (*say)(const char *fmt, ...));
 int guest_futex(Ctx *c);                                         /* 0: an operation that is not known */
 void host_lock(void);                                            /* for the tables of files, mappings and variables */
 void host_unlock(void);
+void java_lock(void), java_unlock(void);                        /* for runtime/jni.c */
 void time_to_guest(uint32_t tm, const void *host_tm);
 #endif

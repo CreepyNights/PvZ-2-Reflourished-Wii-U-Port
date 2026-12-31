@@ -131,7 +131,7 @@ I(vfprintf) { out(c, file(X(0)), X(1), args_list(X(2))); }
 static int next_char(void *f) { return fgetc(f); }
 static void last_char(void *f, int ch) { ungetc(ch, f); }
 I(fscanf) { Args a = args_call(c, 2); Source s = { next_char, last_char, file(X(0)) }; RETI(host_scan(&s, X(1), 0, &a)); }
-I(perror) { fprintf(stderr, "%s: errno %u\n", X(0) ? S(0) : "", (unsigned)ldu32((uint32_t)c->tls + ERRNO_AT)); }
+I(perror) { host_sayf("%s: errno %u", X(0) ? S(0) : "", (unsigned)ldu32((uint32_t)c->tls + ERRNO_AT)); }
 
 /* ---- descriptors: the host's own numbers */
 static int flags(uint32_t g) {
@@ -346,6 +346,13 @@ uint32_t host_data(const char *name) {
     for (uint32_t k = 0; k < 3; k++) if (!strcmp(name, names[k])) {
         if (!std[k] && (std[k] = guest_alloc(16))) stu64(std[k], std_files() + k * FSIZE);
         return std[k];
+    }
+    if (!strncmp(name, "SL_IID_", 7)) {                          /* names of interfaces: only being different matters */
+        static struct { char name[32]; uint32_t at; } ids[16];
+        uint32_t k = 0;
+        while (k < 15 && ids[k].at && strcmp(ids[k].name, name)) k++;
+        if (!ids[k].at && (ids[k].at = guest_alloc(32))) { snprintf(ids[k].name, sizeof ids[k].name, "%s", name); stu64(ids[k].at, ids[k].at + 16); stu32(ids[k].at + 16, k + 1); }
+        return ids[k].at;
     }
     if (!strcmp(name, "timezone")) return zone ? zone : (zone = guest_alloc(16));
     return 0;

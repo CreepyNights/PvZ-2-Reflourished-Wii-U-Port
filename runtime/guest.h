@@ -26,6 +26,10 @@ typedef struct { uint32_t at, target; } GuestReloc;
 extern uint32_t guest_base;                                      /* where the library's image is loaded */
 #define GUEST(va) ((uint64_t)(uint32_t)(guest_base + (va)))
 void guest_trap(uint32_t va) __attribute__((noreturn));
+void guest_stop(const char *why) __attribute__((noreturn));
+typedef struct { const char *name; void (*stub)(Ctx *); int kind; } GuestImport;   /* 0 code, 1 data, 2 optional */
+void guest_import(Ctx *c, uint32_t k);                           /* the host's version of import k */
+void (*guest_find_import(const char *name))(Ctx *);              /* runtime/imports.c */
 extern const uint32_t guest_image_size;
 extern void (**guest_table)(Ctx *);                              /* one slot per guest instruction */
 static inline void guest_call(Ctx *c, uint32_t addr) {           /* call through a function pointer */
@@ -115,6 +119,10 @@ static inline uint32_t f_add##w(uint##w##_t a, uint##w##_t b) { uint##w##_t r = 
 static inline uint32_t f_logic##w(uint##w##_t a, uint##w##_t b) { (void)b; \
     return (uint32_t)(a >> (w - 1)) << 3 | (a == 0) << 2; }
 FL(32) FL(64)
+#define ADC(w) static inline uint32_t f_adc##w(uint##w##_t a, uint##w##_t b, uint32_t in) { \
+    uint##w##_t t = a + b, r = t + in; \
+    return (uint32_t)(r >> (w - 1)) << 3 | (r == 0) << 2 | (t < a || r < t) << 1 | (uint32_t)((~(a ^ b) & (a ^ r)) >> (w - 1)); }
+ADC(32) ADC(64)
 static inline uint32_t f_fcmp(double a, double b) { return a == b ? 6 : a < b ? 8 : a > b ? 2 : 3; }
 static inline int cc_eq(uint32_t f) { return f >> 2 & 1; }
 static inline int cc_hs(uint32_t f) { return f >> 1 & 1; }
@@ -161,6 +169,13 @@ static inline uint##w##_t g_ushl##w(uint##w##_t v, int n) { \
 static inline uint##w##_t g_sshl##w(uint##w##_t v, int n) { \
     return n >= w ? 0 : n >= 0 ? (uint##w##_t)(v << n) : (uint##w##_t)((int##w##_t)v >> (n <= -w ? w - 1 : -n)); }
 VSH(8) VSH(16) VSH(32) VSH(64)
+/* shift right and round: the bit below the result decides; written so that nothing overflows */
+#define RSHR(w) \
+static inline uint##w##_t g_rshr##w##_u(uint##w##_t v, int n) { return (uint##w##_t)((n >= w ? 0 : v >> n) + (v >> (n - 1) & 1)); } \
+static inline int##w##_t g_rshr##w##_s(uint##w##_t v, int n) { \
+    int##w##_t s = (int##w##_t)v; return (int##w##_t)((s >> (n >= w ? w - 1 : n)) + (s >> (n - 1) & 1)); }
+RSHR(8) RSHR(16) RSHR(32) RSHR(64)
+static inline int64_t g_absdiff(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
 static inline int64_t g_sat(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* Load/store-exclusive: the store is a compare-and-swap against the value the load read. A 32-bit CPU
@@ -187,11 +202,14 @@ float g_sqrtf(float v);
 double g_sqrt(double v);
 
 /* runtime/guest.c */
+extern const uint32_t guest_image_bytes, guest_import_count, guest_import_base, guest_init_at, guest_init_count;
+extern const GuestImport guest_imports[];
 extern const uint32_t guest_reloc_count, guest_fn_count;
 extern const uint8_t guest_image[];
 extern const GuestReloc guest_relocs[];
 extern const GuestFn guest_fns[];
-int guest_load(void);
+int guest_load(void);                                            /* 0: not enough memory */
+void guest_missing(void (*say)(const char *name));               /* the imports nobody provides */
 uint32_t guest_alloc(uint32_t size);                             /* zeroed, 16-byte aligned */
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args);
 #endif

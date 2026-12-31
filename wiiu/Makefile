@@ -10,7 +10,7 @@ CFLAGS  := -std=gnu11 -O2 -Wall -Wno-unused-label -Wno-misleading-indentation -f
 LDFLAGS := $(MACHDEP) $(RPXSPECS) -Wl,--gc-sections
 LIBPATHS := -L$(WUT_ROOT)/lib
 LIBS    := -lwut -lm
-OFILES  := $(addprefix $(O)/,main.o guest.o kernels.o kernels_a64.o)
+OFILES  := $(addprefix $(O)/,main.o guest.o imports.o kernels.o kernels_a64.o)
 LD      := $(CC)
 VPATH   := .:../runtime:../bench:../build
 

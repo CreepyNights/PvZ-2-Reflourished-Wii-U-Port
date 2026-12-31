@@ -11,11 +11,11 @@ build/libkernels.so: bench/kernels.c
 	@mkdir -p build
 	$(GUEST) $< -o $@
 
-build/kernels_a64.c: build/libkernels.so recomp/recomp.py
-	python3 recomp/recomp.py translate $< -o $@
+build/kernels_a64.c: build/libkernels.so recomp/recomp.py recomp/neon.py
+	python3 recomp/recomp.py translate --strict $< -o $@
 
-build/test-ppc: build/kernels_a64.c runtime/guest.c runtime/guest.h bench/kernels.c bench/kernels.h bench/test.c
-	powerpc-linux-gnu-gcc $(OPT) -Wall -Wextra -Wno-unused-label -Wno-misleading-indentation -static -o $@ build/kernels_a64.c runtime/guest.c bench/kernels.c bench/test.c -lm
+build/test-ppc: build/kernels_a64.c runtime/guest.c runtime/imports.c runtime/guest.h bench/kernels.c bench/kernels.h bench/test.c
+	powerpc-linux-gnu-gcc $(OPT) -Wall -Wextra -Wno-unused-label -Wno-misleading-indentation -static -o $@ build/kernels_a64.c runtime/guest.c runtime/imports.c bench/kernels.c bench/test.c -lm
 
 test: build/test-ppc
 	qemu-ppc $<
@@ -26,4 +26,10 @@ count: build/test-ppc
 wiiu: build/kernels_a64.c
 	docker run --rm -v $(CURDIR):/src -w /src $(IMAGE) make -C wiiu
 
-.PHONY: all test count wiiu
+# every check: about two minutes on four cores
+check: test
+	python3 bench/insn.py
+	python3 bench/fuzz.py 100
+	python3 bench/realworld.py
+
+.PHONY: all test check count wiiu

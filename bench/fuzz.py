@@ -106,11 +106,11 @@ def run(seed):
         r = sh("clang", "--target=aarch64-linux-android21", "-ffreestanding", o, "-w", "-ffp-contract=off", "-fPIC", "-fvisibility=hidden", "-nostdlib", "-shared", "-fuse-ld=lld", p("f.c"), "-o", p("f.so"))
         if r.returncode:
             return seed, "BUILD " + r.stderr[-300:]
-        r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", p("f.so"), "-o", p("g.c"))
+        r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", p("f.so"), "-o", p("g.c"))
         if r.returncode:
             return seed, "skip " + r.stderr.splitlines()[0]
         r = sh("powerpc-linux-gnu-gcc", "-std=gnu11", "-O2", "-w", "-ffp-contract=off", f"-I{ROOT}/runtime", "-static",
-               p("g.c"), p("f.c"), p("m.c"), f"{ROOT}/runtime/guest.c", "-o", p("t"), "-lm")
+               p("g.c"), p("f.c"), p("m.c"), f"{ROOT}/runtime/guest.c", f"{ROOT}/runtime/imports.c", "-o", p("t"), "-lm")
         if r.returncode:
             return seed, "BUILD " + r.stderr[-300:]
         r = sh("qemu-ppc", p("t"))

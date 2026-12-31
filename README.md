@@ -3,7 +3,7 @@
 Recompilador estático de librerías Android ARM64 a Wii U, pensado como base para ejecutar en la
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
-**Estado: prueba de concepto.** Traduce funciones ARM64, con vectores y atómicos, y produce una app de prueba de
+**Estado: prueba de concepto.** Traduce librerías ARM64 completas, con vectores y atómicos, y produce una app de prueba de
 rendimiento. Todavía no carga ningún juego.
 
 ## Por qué hace falta
@@ -16,10 +16,15 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
 
     python -m pip install capstone pyelftools
     python3 recomp/recomp.py apk juego.apk     # analiza tu APK; no lo modifica
+    python3 recomp/recomp.py imports juego.apk # lo que el juego pide a Android y aún falta
+    python3 recomp/recomp.py translate juego.apk --member libPVZ2.so -o out/pvz2
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
     make wiiu                                  # build/a64bench.wuhb (necesita Docker)
 
-Las pruebas necesitan clang, lld, qemu-user y gcc-powerpc-linux-gnu.
+**No subas la carpeta `out/` a ningún sitio:** sale del código del juego, que no es nuestro. El
+`.gitignore` ya la excluye.
+
+`make check` hace todas las pruebas. Necesitan clang, lld, qemu-user y gcc-powerpc-linux-gnu.
 
 En la consola (Aroma): copia `a64bench.wuhb` a `sd:/wiiu/apps/`, ábrelo y espera a "done". El
 resultado queda también en `a64bench.txt`, en la raíz de la SD.
@@ -28,11 +33,16 @@ resultado queda también en `a64bench.txt`, en la raíz de la SD.
 
 - Los seis kernels dan el mismo resultado que el código nativo en PowerPC big-endian emulado.
 - `python3 bench/fuzz.py 100` compara programas aleatorios con bucles y llamadas.
-- `python3 bench/insn.py` compara 1200 formas de instrucción, una a una, con un ARM64 emulado.
+- `python3 bench/realworld.py` recompila dos librerías reales, zstd y libwebp: comprimen y decodifican
+  imágenes con resultados idénticos, byte a byte, a los de PC.
+- `python3 bench/insn.py` compara 1457 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
-- Una app de Wii U dispone de 224 MiB para código. Crecimiento medido: 3,7 veces (3248 -> 12048 bytes) en los kernels.
+- Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
+  96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con
+  `-Os`. Compilarla entera serían unos 73 o 44 minutos de CPU.
 - El APK de Reflourished 1.5.0 solo trae ARM64: 22,4 MiB de código en `libPVZ2`, 3,9 en `libRFLib` y
-  0,6 en `libc++_shared`. Con el crecimiento medido serían unos 100 MiB.
+  0,6 en `libc++_shared`. Con ese crecimiento serían entre 96 y 108 MiB. Se traduce el 99,96 % de las
+  78 285 funciones encontradas en `libPVZ2`.
 - En Cemu 2.6 coincidieron los cinco kernels de la primera versión (sin `k_calls`). Sus tiempos dependen del PC, no de la consola.
 
 En una Wii U real (921 MiB libres en un solo bloque), con los seis resultados correctos:
@@ -51,12 +61,13 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
-2. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
-3. Importaciones: libc, libc++, pthread, zlib, JNI.
-4. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
-5. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.
-6. Los hooks del mod sobre el código recompilado.
+1. Enlazar una librería tan grande: los saltos de PowerPC alcanzan 32 MiB.
+2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
+3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
+4. Importaciones: hay una parte de libc y libm. Faltan archivos, hilos, zlib, JNI y más.
+5. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
+6. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.
+7. Los hooks del mod sobre el código recompilado.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.

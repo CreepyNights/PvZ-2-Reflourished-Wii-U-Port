@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Static recompiler: AArch64 ELF shared object -> C for a 32-bit big-endian host.
 
-  recomp.py translate lib.so -o out.c     translate every function symbol
+  recomp.py translate lib.so -o out.c     translate a library into one file
+  recomp.py translate game.apk --member libX.so -o folder
+                                          a large library, split into many files
+  recomp.py imports game.apk              what its libraries still need from Android
   recomp.py coverage  lib.so              how much of a library the translator knows
   recomp.py apk       game.apk            the same for every ARM64 library in your own APK
 
 Guest memory stays little-endian; every access goes through the byte-swapping helpers
 in runtime/guest.h. Guest pointers are 64-bit values holding a 32-bit host address.
-An instruction the translator does not know is an error, never a silent guess.
+A function with an instruction the translator does not know becomes a stub that stops the program and
+says which one: never a silent guess.
 """
-import argparse, bisect, collections, io, os, re, sys, zipfile
+import argparse, bisect, collections, io, multiprocessing, os, re, sys, time, zipfile
 try:
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     from capstone import arm64_const as A
@@ -68,6 +72,10 @@ class Lib:
 
         self.named = len(self.funcs)
         self.eh_functions()
+        self.image_end = (max(v + m for v, _, m, _, _ in self.segs) + 4095) & ~4095
+        self.imports, self.odd_relocs = [], collections.Counter()
+        self.relocs = self.read_relocs()
+        self.plt = self.read_plt()
 
     def eh_functions(self):
         """Exception tables list every C++ function's start and size, named or not."""
@@ -122,24 +130,116 @@ class Lib:
                 return d[va - v:va - v + n]
         raise ValueError(hex(va))
 
-    def relocs(self):
-        out = []
+    def in_code(self, va):
+        return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
+
+    def import_at(self, name, kind):
+        """Imports get addresses after the image, 16 bytes each: callable, and zero when read."""
+        if (name, kind) not in self.imports_index:
+            self.imports_index[name, kind] = len(self.imports)
+            self.imports.append((name, kind))
+        return self.image_end + 16 * self.imports_index[name, kind]
+
+    def read_relocs(self):
+        """[(address, value)]"""
+        out, self.imports_index, self.got = [], {}, {}
+
+        def one(off, info, addend, syms):
+            t = info & 0xffffffff
+            if t == 1027:                                            # RELATIVE
+                return out.append((off, addend))
+            if t not in (257, 1025, 1026):                           # not ABS64, GLOB_DAT, JUMP_SLOT
+                self.odd_relocs[t] += 1
+                return
+            s = syms.get_symbol(info >> 32)
+            if s["st_shndx"] != "SHN_UNDEF":
+                return out.append((off, s["st_value"] + addend))
+            kind = 2 if s["st_info"]["bind"] == "STB_WEAK" else 1 if s["st_info"]["type"] == "STT_OBJECT" else 0
+            out.append((off, self.import_at(s.name, kind) + addend))
+
         for sec in self.elf.iter_sections():
-            if sec["sh_type"] != "SHT_RELA":
+            kind, d = sec["sh_type"], None
+            kind = {0x60000002: "SHT_ANDROID_RELA", 0x6fffff00: "SHT_RELR", 19: "SHT_RELR"}.get(kind, kind)
+            if kind not in ("SHT_RELA", "SHT_ANDROID_RELA", "SHT_RELR", "SHT_ANDROID_RELR"):
                 continue
-            syms = self.elf.get_section(sec["sh_link"])
-            for r in sec.iter_relocations():
-                t, off = r["r_info_type"], r["r_offset"]
-                if t == 1027:                                       # RELATIVE
-                    out.append((off, r["r_addend"]))
-                elif t in (257, 1025, 1026):                        # ABS64, GLOB_DAT, JUMP_SLOT
-                    s = syms.get_symbol(r["r_info_sym"])
-                    if s["st_shndx"] == "SHN_UNDEF":
-                        raise Unsupported(f"import {s.name}: imports are not bridged yet")
-                    out.append((off, s["st_value"] + (r["r_addend"] if t == 257 else 0)))
-                else:
-                    raise Unsupported(f"relocation type {t}")
+            d = sec.data()
+            u64 = lambda p: int.from_bytes(d[p:p + 8], "little")
+            if kind.endswith("RELR"):                                # an address, then bitmaps of the words after it
+                at = 0
+                for p in range(0, len(d), 8):
+                    v = u64(p)
+                    places = [v] if not v & 1 else [at + 8 * n for n in range(63) if v >> (n + 1) & 1]
+                    at = v + 8 if not v & 1 else at + 63 * 8
+                    out += [(x, int.from_bytes(self.read(x, 8), "little")) for x in places]
+                continue
+            syms = self.elf.get_section(sec["sh_link"]) if sec["sh_link"] else self.elf.get_section_by_name(".dynsym")
+            if kind == "SHT_RELA":
+                for p in range(0, len(d), 24):
+                    a = u64(p + 16)
+                    one(u64(p), u64(p + 8), a - (1 << 64) if a >> 63 else a, syms)
+                continue
+            if d[:4] != b"APS2":                                     # Android's packed form
+                sys.exit(f"{sec.name}: unknown packed relocations")
+            pos = 4
+
+            def sleb():
+                nonlocal pos
+                v = sh = 0
+                while True:
+                    x = d[pos]
+                    pos += 1
+                    v |= (x & 127) << sh
+                    sh += 7
+                    if not x & 128:
+                        return v - (1 << sh) if x & 64 else v
+            left, off, addend = sleb(), sleb(), 0
+            while left > 0:
+                n, flags = sleb(), sleb()
+                by_info, by_delta, by_addend, has_addend = (flags >> b & 1 for b in range(4))
+                delta = sleb() if by_delta else 0
+                info = sleb() if by_info else 0
+                if has_addend and by_addend:
+                    addend += sleb()
+                elif not has_addend:
+                    addend = 0
+                for _ in range(n):
+                    off += delta if by_delta else sleb()
+                    i = info if by_info else sleb()
+                    if has_addend and not by_addend:
+                        addend += sleb()
+                    one(off, i, addend, syms)
+                left -= n
+        self.got = dict(out)
         return out
+
+    def read_plt(self):
+        """Linker stubs: address -> where the stub jumps"""
+        out, md = {}, Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+        md.detail = True
+        for sec in self.elf.iter_sections():
+            if not sec.name.startswith((".plt", ".iplt")):
+                continue
+            run, page, slot = [], 0, None
+            for i in md.disasm(sec.data(), sec["sh_addr"]):
+                run.append(i.address)
+                if i.mnemonic == "adrp":
+                    page, slot = i.operands[1].imm, None
+                elif i.mnemonic == "ldr" and i.op_str.startswith("x17") and i.operands[1].type == OP_MEM:
+                    slot = page + i.operands[1].mem.disp
+                elif i.mnemonic == "br":
+                    if slot in self.got:
+                        out.update(dict.fromkeys(run, self.got[slot]))
+                    run = []
+                elif i.mnemonic == "nop":
+                    run = []
+        return out
+
+    def callee(self, t):
+        """(C function, address still to be translated or None) for a direct call to t"""
+        t = self.plt.get(t, t)
+        if t >= self.image_end:
+            return f"imp_{(t - self.image_end) // 16}", None
+        return f"fn_{t:x}", t
 
 
 class Fn:
@@ -152,6 +252,84 @@ class Fn:
         self.fkind = {}                       # FP register -> widths this function uses it with
         self.flag = None                      # (kind, width) of the last flag setter in this block
         self.calls = set()
+        self.jumps = {i.address: self.jump(k) for k, i in enumerate(self.ins) if i.mnemonic == "br"}
+        self.anywhere = "?" in self.jumps.values()
+
+    # ---- br: a switch, or a tail call through a pointer
+    def writer(self, k, n):
+        """Index of the last instruction before k that sets general register n"""
+        for j in range(k - 1, -1, -1):
+            i = self.ins[j]
+            if i.operands and i.operands[0].type == OP_REG and not i.mnemonic.startswith(("st", "cmp", "cmn", "tst", "cb", "tb", "ccm", "b")):
+                regs = [i.operands[0].reg] + ([i.operands[1].reg] if i.mnemonic.startswith("ldp") else [])
+                if any(self.num(i, r) == n for r in regs):
+                    return j
+        return None
+
+    @staticmethod
+    def num(i, r):
+        n = {"fp": "x29", "lr": "x30"}.get(i.reg_name(r), i.reg_name(r) or "")
+        return int(n[1:]) if n[:1] in ("x", "w") and n[1:].isdigit() else None
+
+    def constant(self, k, n):
+        """The address an adr, adrp or adrp + add leaves in register n before instruction k"""
+        j = self.writer(k, n)
+        if j is None:
+            return None
+        i = self.ins[j]
+        if i.mnemonic in ("adr", "adrp"):
+            return i.operands[1].imm
+        if i.mnemonic == "add" and i.operands[2].type == OP_IMM:
+            base = self.constant(j, self.num(i, i.operands[1].reg))
+            return None if base is None else base + i.operands[2].imm
+        return None
+
+    def jump(self, k):
+        """The targets of the br at k; None for a tail call; "?" when it looks like a switch but is not
+        one of the shapes compilers make, and then every instruction must stay reachable."""
+        i = self.ins[k]
+        j = self.writer(k, self.num(i, i.operands[0].reg))
+        if j is None or self.ins[j].mnemonic != "add" or self.ins[j].operands[2].type != OP_REG:
+            return None
+        a = self.ins[j]
+        for x, y in ((1, 2), (2, 1)):
+            e = self.writer(j, self.num(a, a.operands[y].reg))
+            base = self.constant(j, self.num(a, a.operands[x].reg))
+            if e is None or base is None or self.ins[e].operands[-1].type != OP_MEM or not self.ins[e].operands[-1].mem.index:
+                continue
+            ld = self.ins[e]
+            size = {"ldrb": 1, "ldrh": 2, "ldrsb": 1, "ldrsh": 2, "ldrsw": 4, "ldr": 4}.get(ld.mnemonic)
+            table = self.constant(e, self.num(ld, ld.operands[-1].mem.base))
+            if not size or table is None:
+                continue
+            signed, shift = ld.mnemonic.startswith("ldrs") or size == 4, a.operands[y].shift.value
+            idx, limit = self.num(ld, ld.operands[-1].mem.index), 4096
+            for b in range(e - 1, max(e - 40, -1), -1):
+                c = self.ins[b]
+                if c.mnemonic == "cmp" and c.operands[1].type == OP_IMM and self.num(c, c.operands[0].reg) == idx:
+                    limit = c.operands[1].imm + 1
+                    break
+            out = []
+            for n in range(limit):
+                try:
+                    t = base + (int.from_bytes(self.lib.read(table + n * size, size), "little", signed=signed) << shift)
+                except ValueError:
+                    break
+                if not self.va <= t < self.end or t & 3:
+                    break
+                out.append(t)
+            if out:
+                return sorted(set(out))
+        return "?"
+
+    def targets(self, i):
+        """Addresses inside this function that i can jump to"""
+        if i.mnemonic == "br":
+            t = self.jumps[i.address]
+            t = t if isinstance(t, list) else []
+        else:
+            t = [i.operands[-1].imm] if is_branch(i) else []
+        return [x for x in t if self.va <= x < self.end]
 
     # ---- operands
     def reg(self, i, r):
@@ -295,12 +473,17 @@ class Fn:
     # ---- control flow
     def goto(self, t):
         if self.va <= t < self.end:
-            return f"{{ @INTO@ goto L{t:x}; }}"
+            return f"{{ @INTO{t:x}@ goto L{t:x}; }}"
         return self.tail(t)
 
     def tail(self, t):
-        self.calls.add(t)
-        return f"{{ @CALL@ fn_{t:x}(c); return; }}"
+        return f"{{ @CALL@ {self.direct(t)}(c); return; }}"
+
+    def direct(self, t):
+        name, t = self.lib.callee(t)
+        if t is not None:
+            self.calls.add(t)
+        return name
 
     def one(self, i):
         m, o = i.mnemonic, i.operands
@@ -323,13 +506,16 @@ class Fn:
             t = f"((uint{w}_t){v} >> {bit}) & 1"
             return f"if ({'!' if m == 'tbz' else ''}({t})) {self.goto(o[2].imm)}"
         if m == "bl":
-            self.calls.add(o[0].imm)
-            return f"@CALL@ fn_{o[0].imm:x}(c); @GET@"
+            return f"@CALL@ {self.direct(o[0].imm)}(c); @GET@"
         if m == "blr":
             return f"{{ uint32_t t_ = (uint32_t){self.rd(i, o[0].reg)}; @CALL@ guest_call(c, t_); @GET@ }}"
         if m == "br":
-            # A switch's jump table lands inside this function; anything else is a tail call.
-            tgt = self.rd(i, o[0].reg)
+            tgt, to = self.rd(i, o[0].reg), self.jumps[i.address]
+            if to is None:
+                return f"{{ uint32_t t_ = (uint32_t){tgt}; @CALL@ guest_call(c, t_); return; }}"
+            if to != "?":
+                cases = " ".join(f"case {t:#x}u: {self.goto(t)}" for t in to)
+                return f"switch ((uint32_t){tgt} - guest_base) {{ {cases} default: guest_trap({i.address:#x}u); }}"
             return f"{{ t_br = (uint32_t){tgt} - guest_base; goto dispatch; }}"
         if m in ("adr", "adrp"):
             return self.wr(i, o[0].reg, f"GUEST({o[1].imm:#x}u)")
@@ -529,6 +715,11 @@ class Fn:
             f = self.setf("fcmp", w, R(0), R(1))
             self.flag = None
             return f"if ({c}) {{ {f} }} else nzcv = {o[2].imm};"
+        if m in ("adcs", "sbcs", "ngcs"):
+            a, b = (V(1), V(2)) if m != "ngcs" else ("0", V(1))
+            self.flag = None
+            return (f"{{ {T} a_ = {a}, b_ = {'' if m == 'adcs' else '~'}{b}; uint32_t in_ = nzcv >> 1 & 1; "
+                    f"nzcv = f_adc{w}(a_, b_, in_); {W('a_ + b_ + in_')} }}")
         if m in ("adc", "sbc", "ngc"):
             a, b = (V(1), V(2)) if m != "ngc" else ("0", V(1))
             return W(f"{a} + {'' if m == 'adc' else '~'}{b} + (nzcv >> 1 & 1)")
@@ -552,9 +743,9 @@ class Fn:
         at = {i.address: k for k, i in enumerate(self.ins)}
         preds = [[] for _ in self.ins]
         for k, i in enumerate(self.ins):
-            if is_branch(i) and i.operands[-1].imm in at:
-                preds[at[i.operands[-1].imm]].append(k)
-            if i.mnemonic not in ("b", "ret", "udf", "brk") and k + 1 < n:
+            for t in self.targets(i):
+                preds[at[t]].append(k)
+            if i.mnemonic not in ENDS and k + 1 < n:
                 preds[k + 1].append(k)
         succs = [[] for _ in self.ins]
         for t, ps in enumerate(preds):
@@ -606,10 +797,9 @@ class Fn:
 
     def emit(self):
         starts = {self.va}
-        has_br = any(i.mnemonic == "br" for i in self.ins)
+        has_br = self.anywhere
         for i in self.ins:
-            if is_branch(i) and self.va <= i.operands[-1].imm < self.end:
-                starts.add(i.operands[-1].imm)
+            starts.update(self.targets(i))
         text, writes = [], []
         for i in self.ins:
             if i.address in starts or has_br:
@@ -624,10 +814,9 @@ class Fn:
         dirty, enter = self.dirty_sets(writes, has_br)
         body = []
         for k, (i, t, d) in enumerate(zip(self.ins, text, dirty)):
-            if k and i.address in enter and self.ins[k - 1].mnemonic not in ("b", "ret", "udf", "brk"):
+            if k and i.address in enter and self.ins[k - 1].mnemonic not in ENDS:
                 body.append("  " + self.put(enter[i.address][1](k - 1)))          # falling into a loop
-            t = t.replace("@INTO@", self.put(enter[i.operands[-1].imm][1](k))
-                          if is_branch(i) and i.operands[-1].imm in enter else "")
+            t = re.sub(r"@INTO([0-9a-f]+)@", lambda m: self.put(enter[int(m[1], 16)][1](k)) if int(m[1], 16) in enter else "", t)
             if i.address in starts or has_br:
                 body.append(f"L{i.address:x}:")
             t = t.replace("@CALL@", self.put(d | sp)).replace("@RET@", self.put(d & RESULTS))
@@ -671,6 +860,9 @@ class Fn:
         return re.sub(r"\bf(\d+)\.[sd]\b", sub, t)
 
 
+ENDS = ("b", "br", "ret", "udf", "brk")
+
+
 def is_branch(i):
     return i.mnemonic in ("b", "cbz", "cbnz", "tbz", "tbnz") or i.mnemonic.startswith("b.")
 
@@ -679,39 +871,141 @@ def i_cond(i):
     return i.op_str.rsplit(",", 1)[1].strip()
 
 
+def open_lib(path, member):
+    if not zipfile.is_zipfile(path):
+        return Lib(path)
+    with zipfile.ZipFile(path) as z:
+        name = f"lib/arm64-v8a/{member}"
+        if name not in z.namelist():
+            sys.exit(f"{path}: no {name}")
+        return Lib(io.BytesIO(z.read(name)), name)
+
+
+def worker_start(path, member):
+    global W_LIB, W_MD
+    W_LIB, W_MD = open_lib(path, member), Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    W_MD.detail = True
+
+
+def worker(jobs):
+    out = []
+    for va, size in jobs:
+        try:
+            f = Fn(W_LIB, W_MD, va, size)
+            out.append((va, f.emit(), f.calls, None, f.anywhere))
+        except Unsupported as e:
+            why = str(e).replace("\\", "").replace('"', "'")
+            out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False))
+    return out
+
+
+def extent(lib, md, t, starts):
+    """Where code reached at t ends: hand-written assembly and shared tails are in no table."""
+    k = bisect.bisect_right(starts, t) - 1
+    end = next((s["sh_addr"] + s["sh_size"] for s in lib.code if s["sh_addr"] <= t < s["sh_addr"] + s["sh_size"]), None)
+    if end is None:
+        return None
+    if k >= 0 and t < starts[k] + lib.funcs[starts[k]]:
+        return starts[k] + lib.funcs[starts[k]] - t                  # inside a known function: to its end
+    if k + 1 < len(starts):
+        end = min(end, starts[k + 1])
+    far, va = t, t
+    while va < end:
+        i = next(md.disasm(lib.read(va, 4), va), None)
+        if i is None:
+            break
+        if is_branch(i) and t <= i.operands[-1].imm < end:
+            far = max(far, i.operands[-1].imm)
+        va += 4
+        if i.mnemonic in ENDS and va > far:
+            break
+    return va - t
+
+
 def translate(a):
-    lib = Lib(a.lib)
+    t0, lib = time.time(), open_lib(a.lib, a.member)
+    whole = not a.o.endswith(".c")
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
     md.detail = True
-    fns, errs, calls = [], collections.Counter(), set()
-    for va, size in sorted(lib.funcs.items()):
-        try:
-            f = Fn(lib, md, va, size)
-            fns.append((va, f.emit()))
-            calls |= f.calls
-        except Unsupported as e:
-            errs[str(e)] += 1
-            print(f"{lib.names[va]}: {e}", file=sys.stderr)
-    missing = calls - {v for v, _ in fns}
-    if errs or missing:
-        sys.exit(f"{sum(errs.values())} functions not translated; {len(missing)} call targets missing")
-    size = max(v + m for v, _, m, _, _ in lib.segs)
-    img = bytearray(size)
+    done, errs, guessed, wild = {}, collections.Counter(), 0, 0
+    pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
+    todo = dict(lib.funcs)
+    pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member)) if whole else None
+    if not whole:
+        worker_start(a.lib, a.member)
+    while todo:
+        jobs, wanted = sorted(todo.items()), set()
+        chunks = [jobs[k:k + 200] for k in range(0, len(jobs), 200)]
+        for n, res in enumerate(pool.imap_unordered(worker, chunks) if pool else map(worker, chunks)):
+            for va, text, calls, why, any_ in res:
+                done[va] = text
+                wanted |= calls
+                wild += any_
+                if why:
+                    errs[va] = why
+            if whole and sys.stderr.isatty():
+                print(f"\r{len(done)} functions, {time.time() - t0:.0f} s ", end="", file=sys.stderr, flush=True)
+        starts, todo = sorted(lib.funcs), {}
+        for t in sorted((wanted | pointers) - set(done)):
+            size = extent(lib, md, t, starts)
+            if size:
+                todo[t] = size
+            elif t not in pointers:
+                errs[t] = "a call outside the code"
+                done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: not code"); }}\n'
+        guessed += len(todo)
+    if pool:
+        pool.close()
+    img = bytearray(max(v + fs for v, fs, _, _, _ in lib.segs))
     for v, fs, _, _, d in lib.segs:
         img[v:v + fs] = d[:fs]
-    with open(a.o, "w") as o:
-        o.write('/* generated by recomp.py; do not edit */\n#include "guest.h"\n\n')
-        o.writelines(f"void fn_{v:x}(Ctx *c);\n" for v, _ in fns)
-        o.write("\n" + "\n".join(t for _, t in fns))
-        o.write(f"\nconst uint32_t guest_image_size = {size:#x}u;\nconst uint8_t guest_image[] = {{")
-        o.write(",".join(map(str, img)) + "};\n")
-        rel = lib.relocs()
-        o.write(f"const uint32_t guest_reloc_count = {len(rel)};\nconst GuestReloc guest_relocs[] = {{")
-        o.write(",".join(f"{{{x:#x}u,{y:#x}u}}" for x, y in rel) + ("" if rel else "{0,0}") + "};\n")
-        o.write(f"const uint32_t guest_fn_count = {len(fns)};\nconst GuestFn guest_fns[] = {{\n")
-        o.writelines(f'  {{{v:#x}u, fn_{v:x}, "{lib.names[v]}"}},\n' for v, _ in fns)
-        o.write("};\n")
-    print(f"{len(fns)} functions, {sum(lib.funcs[v] for v, _ in fns)} bytes of ARM64 code -> {a.o}")
+    order, q = sorted(done), lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    head = '/* generated by recomp.py; do not edit */\n#include "guest.h"\n'
+    protos = "".join(f"void fn_{v:x}(Ctx *c);\n" for v in order) + "".join(f"void imp_{k}(Ctx *c);\n" for k in range(len(lib.imports)))
+    tab = [f"\nconst uint32_t guest_image_size = {lib.image_end + 16 * len(lib.imports):#x}u, guest_image_bytes = {len(img):#x}u;\n"]
+    if whole:
+        tab.append('__asm__(".section .rodata\\n.balign 16\\n.globl guest_image\\nguest_image: .incbin \\"image.bin\\"\\n.previous");\n')
+    else:
+        tab.append(f"const uint8_t guest_image[] = {{{','.join(map(str, img))}}};\n")
+    tab.append(f"const uint32_t guest_reloc_count = {len(lib.relocs)};\nconst GuestReloc guest_relocs[] = {{")
+    tab.append(",".join(f"{{{x:#x}u,{y & 0xffffffff:#x}u}}" for x, y in lib.relocs) + ("" if lib.relocs else "{0,0}") + "};\n")
+    tab.append(f"const uint32_t guest_fn_count = {len(order)};\nconst GuestFn guest_fns[] = {{\n")
+    tab += [f"  {{{v:#x}u, fn_{v:x}, {q(lib.names[v]) if v in lib.names else 0}}},\n" for v in order]
+    tab.append(f"}};\nconst uint32_t guest_import_count = {len(lib.imports)}, guest_import_base = {lib.image_end:#x}u;\n")
+    tab += [f"void imp_{k}(Ctx *c) {{ guest_import(c, {k}); }}\n" for k in range(len(lib.imports))]
+    tab.append("const GuestImport guest_imports[] = {\n" + "".join(f"  {{{q(n)}, imp_{k}, {kind}}},\n" for k, (n, kind) in enumerate(lib.imports)) + "  {0, 0, 0}};\n")
+    init = lib.elf.get_section_by_name(".init_array")
+    tab.append(f"const uint32_t guest_init_at = {init['sh_addr'] if init else 0:#x}u, guest_init_count = {init['sh_size'] // 8 if init else 0};\n")
+    if whole:
+        os.makedirs(a.o, exist_ok=True)
+        put = lambda name, data: open(os.path.join(a.o, name), "wb").write(data if isinstance(data, bytes) else data.encode())
+        put("image.bin", bytes(img))
+        put("tables.c", head + protos + "".join(tab))
+        parts, k = 0, 0
+        while k < len(order):
+            chunk, size = [], 0
+            while k < len(order) and size < a.part << 20:
+                chunk.append(done[order[k]])
+                size += len(chunk[-1])
+                k += 1
+            text = "\n".join(chunk)
+            used = sorted(set(re.findall(r"\b((?:fn|imp)_[0-9a-f]+)\(", text)))
+            put(f"part{parts:03}.c", head + "".join(f"void {u}(Ctx *c);\n" for u in used) + "\n" + text)
+            parts += 1
+        where = f"{a.o}{os.sep}: {parts} parts"
+    else:
+        with open(a.o, "w") as o:
+            o.write(head + "\n" + protos + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
+        where = a.o
+    print(f"{len(order)} functions ({guessed} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
+    print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {wild} functions with an unrecognised jump, "
+          f"{sum(map(len, done.values())) / 2**20:.1f} MiB of C, {time.time() - t0:.0f} s")
+    if lib.odd_relocs:
+        print("relocation types not handled:", dict(lib.odd_relocs))
+    for va, why in sorted(errs.items())[:a.top if whole else None]:
+        print(f"  stub {lib.names.get(va, hex(va))}: {why}", file=sys.stdout if whole else sys.stderr)
+    if errs and a.strict:
+        sys.exit(1)
 
 
 def coverage(a, lib=None):
@@ -728,7 +1022,7 @@ def coverage(a, lib=None):
             for i in slow.disasm(word, va):
                 f = Fn.__new__(Fn)
                 f.lib, f.va, f.end, f.ins, f.flag = lib, va, va + 4, [i], None
-                f.used, f.fused, f.written, f.fkind, f.calls = set(), set(), set(), {}, set()
+                f.used, f.fused, f.written, f.fkind, f.calls, f.jumps = set(), set(), set(), {}, set(), {va: None}
                 try:
                     f.one(i)
                     shapes[key] = True
@@ -775,10 +1069,35 @@ def apk(a):
                 coverage(a, Lib(io.BytesIO(z.read(i)), i.filename))
 
 
-p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-sp = p.add_subparsers(required=True)
-q = sp.add_parser("translate"); q.add_argument("lib"); q.add_argument("-o", required=True); q.set_defaults(f=translate)
-q = sp.add_parser("coverage"); q.add_argument("lib"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=coverage)
-q = sp.add_parser("apk"); q.add_argument("apk"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=apk)
-a = p.parse_args()
-a.f(a)
+def imports(a):
+    """What the game's libraries need from Android, leaving out what they provide to each other"""
+    with zipfile.ZipFile(a.apk) as z:
+        libs = {n.split("/")[-1]: Lib(io.BytesIO(z.read(n)), n) for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
+    own = {s.name for l in libs.values() for s in l.elf.get_section_by_name(".dynsym").iter_symbols() if s["st_shndx"] != "SHN_UNDEF"}
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "imports.c")) as f:
+        c = f.read()
+    ready = set(re.findall(r'\{ "(\w+)", i_', c)) | set(re.findall(r"\bF\((\w+)\)", c)) | {n + x for n in re.findall(r"\bFF\((\w+)\)", c) for x in ("", "f")}
+    for name, l in sorted(libs.items()):
+        if a.member and name not in a.member.split(","):
+            continue
+        need = sorted({n for n, _ in l.imports} - own)
+        print(f"\n{name}: {len(need)} from Android, {len(set(need) & ready)} ready; relocations not handled: {dict(l.odd_relocs) or 'none'}")
+        print(" ".join(n for n in need if n not in ready))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(required=True)
+    q = sp.add_parser("translate"); q.add_argument("lib"); q.add_argument("-o", required=True)
+    q.add_argument("--member", default="libPVZ2.so", help="which library of an APK")
+    q.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1)); q.add_argument("--part", type=int, default=2, help="MiB of C per file")
+    q.add_argument("--top", type=int, default=40); q.add_argument("--strict", action="store_true", help="fail if anything is left as a stub"); q.set_defaults(f=translate)
+    q = sp.add_parser("coverage"); q.add_argument("lib"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=coverage)
+    q = sp.add_parser("apk"); q.add_argument("apk"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=apk)
+    q = sp.add_parser("imports"); q.add_argument("apk"); q.add_argument("--member", default="libPVZ2.so,libRFLib.so,libc++_shared.so,libNimble.so"); q.set_defaults(f=imports)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

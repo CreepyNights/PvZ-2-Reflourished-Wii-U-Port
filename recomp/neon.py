@@ -93,7 +93,7 @@ class Vec:
             return self.structs()
 
         # ---- between general and vector registers
-        if m in ("umov", "smov") or (m == "mov" and self.isreg(0, "wx")):
+        if m in ("umov", "smov") or (m in ("mov", "fmov") and self.isreg(0, "wx")):
             _, _, w = self.fn.reg(i, o[0].reg)
             e = self.src(1, 0, "s" if m == "smov" else "u")
             return self.fn.wr(i, o[0].reg, f"(uint{w}_t)(int{w}_t){e}" if m == "smov" else e)
@@ -107,7 +107,7 @@ class Vec:
             if m == "mov":
                 self.fn.written.add(("f", d))
                 return f"f{d} = f{s};" + (f" f{d}.q[1] = 0;" if cnt * b == 64 else "")
-        if m in ("mov", "ins") and didx is not None:
+        if m in ("mov", "ins", "fmov") and didx is not None:
             e = f"(uint{b}_t){self.gpr(1)}" if self.isreg(1, "wx") else self.src(1, 0)
             return self.out(d, [f"{self.T(b, didx)} = {e};"], keep=True)
         if didx is not None:
@@ -152,6 +152,24 @@ class Vec:
             return each(lambda j: f"({U}){f.format(t=self.T(b, j), a=S(1, j), b=S(2, j))}", keep=True)
         if m in ("umin", "umax", "smin", "smax") and n == 3:
             return each(lambda j: f"{S(1, j, m[0])} {'<' if m[1:] == 'min' else '>'} {S(2, j, m[0])} ? {S(1, j)} : {S(2, j)}")
+        lo = lambda sg: f"-{1 << (b - 1)}ll" if sg == "s" else "0"
+        hi = lambda sg: f"{(1 << (b - (sg == 's'))) - 1}ll"
+        if b < 64 and m[1:] in ("hadd", "rhadd", "hsub", "abd", "aba", "qadd", "qsub") and n == 3 and m[0] in "us":
+            sg = m[0]
+            x, y = (lambda j: f"(int64_t){S(1, j, sg)}"), (lambda j: f"(int64_t){S(2, j, sg)}")
+            f = {"hadd": "({x} + {y}) >> 1", "rhadd": "({x} + {y} + 1) >> 1", "hsub": "({x} - {y}) >> 1", "abd": "g_absdiff({x}, {y})",
+                 "aba": "{t} + g_absdiff({x}, {y})", "qadd": f"g_sat({{x}} + {{y}}, {lo(sg)}, {hi(sg)})",
+                 "qsub": f"g_sat({{x}} - {{y}}, {lo(sg)}, {hi(sg)})"}[m[1:]]
+            return each(lambda j: f"({U})({f.format(x=x(j), y=y(j), t=self.T(b, j))})", keep=m[1:] == "aba")
+        if m in ("sqdmulh", "sqrdmulh") and b in (16, 32):
+            r = f" + (1ll << {b - 2})" if m == "sqrdmulh" else ""   # halved before the shift, so nothing overflows
+            return each(lambda j: f"({U})g_sat(((int64_t){S(1, j, 's')} * {S(2, j, 's')}{r}) >> {b - 1}, {lo('s')}, {hi('s')})")
+        if m in ("urshr", "srshr", "ursra", "srsra"):
+            v, sg = o[2].imm, m[0]
+            e = lambda j: f"g_rshr{b}_{sg}({S(1, j)}, {v})"
+            if m.endswith("sra"):
+                return each(lambda j: f"({U})({self.T(b, j)} + {e(j)})", keep=True)
+            return each(lambda j: f"({U}){e(j)}")
         if m in CMPS:
             k, op = CMPS[m]
             rhs = (lambda j: S(2, j, k)) if o[2].type == A.ARM64_OP_REG else (lambda j: "0")
@@ -219,6 +237,21 @@ class Vec:
             return put([get.replace(idx[0], e) + " : 0" for e in idx])
 
         # ---- narrower, wider, across
+        if base in ("addhn", "subhn", "raddhn", "rsubhn"):
+            half, r = cnt // 2 if two else 0, f" + (1ull << {b - 1})" if base[0] == "r" else ""
+            op = "+" if "add" in base else "-"
+            return self.out(d, [f"{self.T(b, half + j)} = ({U})(((uint64_t){S(1, j)} {op} {S(2, j)}{r}) >> {b});" for j in range(self.arr(1)[1])], two)
+        N = {"rshrn": ("u", 1, ""), "uqshrn": ("u", 0, "u"), "uqrshrn": ("u", 1, "u"), "sqshrn": ("s", 0, "s"),
+             "sqrshrn": ("s", 1, "s"), "sqshrun": ("s", 0, "u"), "sqrshrun": ("s", 1, "u")}
+        if base in N and b < 32 or base == "rshrn":
+            sg, rnd, sat = N[base]
+            c1, half, v = self.arr(1), cnt // 2 if two else 0, o[2].imm
+            body = []
+            for j in range(c1[1]):
+                e = f"g_rshr{c1[2]}_{sg}({S(1, j)}, {v})" if rnd else f"({S(1, j, sg)} >> {v})"
+                e = f"g_sat((int64_t){e}, {lo(sat)}, {hi(sat)})" if sat else e
+                body.append(f"{self.T(b, half + j)} = ({U}){e};")
+            return self.out(d, body, two)
         if base in ("xtn", "shrn", "sqxtn", "uqxtn", "sqxtun", "fcvtn"):
             half = cnt // 2 if two else 0
             wide = self.arr(1)[1]
@@ -270,6 +303,8 @@ class Vec:
             c, op = self.arr(1)[1], "<" if "min" in m else ">"
             return self.out(d, [f"{self.T(b, 0)} = {S(1, 0)};"] +
                             [f"if ({S(1, j, m[0])} {op} (({'int' if m[0] == 's' else 'uint'}{b}_t){self.T(b, 0)})) {self.T(b, 0)} = {S(1, j)};" for j in range(1, c)])
+        if m in ("uadalp", "sadalp"):
+            return self.out(d, [f"{self.T(b, j)} += ({U})(int{b}_t){S(1, 2 * j, m[0])} + ({U})(int{b}_t){S(1, 2 * j + 1, m[0])};" for j in range(cnt)], True, cnt * b)
         if m in ("uaddlp", "saddlp"):
             return put([f"({U})(({U})(int{b}_t){S(1, 2 * j, m[0])} + ({U})(int{b}_t){S(1, 2 * j + 1, m[0])})" for j in range(cnt)])
         raise fail

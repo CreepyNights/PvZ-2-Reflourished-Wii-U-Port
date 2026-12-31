@@ -3,9 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#define STACK (1u << 20)
 uint32_t guest_base;
 void (**guest_table)(Ctx *);
 static uint32_t stack_top, tls;
+static void (**bound)(Ctx *);
 
 float g_sqrtf(float v) { return sqrtf(v); }
 double g_sqrt(double v) { return sqrt(v); }
@@ -33,6 +35,20 @@ int stx64(uint32_t a, uint64_t want, uint64_t v) {
     return ok;
 }
 
+void guest_stop(const char *why) {
+    fprintf(stderr, "guest stopped: %s\n", why);
+    abort();
+}
+
+void guest_import(Ctx *c, uint32_t k) {
+    if (!bound[k]) guest_stop(guest_imports[k].name);
+    bound[k](c);
+}
+
+void guest_missing(void (*say)(const char *name)) {
+    for (uint32_t k = 0; k < guest_import_count; k++) if (!bound[k]) say(guest_imports[k].name);
+}
+
 void guest_trap(uint32_t va) {
     fprintf(stderr, "guest trap at %#x\n", (unsigned)va);
     abort();
@@ -46,21 +62,38 @@ uint32_t guest_alloc(uint32_t size) {
 int guest_load(void) {
     uint8_t *p = calloc(1, guest_image_size + 4096);
     guest_table = calloc(guest_image_size / 4 + 1, sizeof *guest_table);
-    uint32_t stack = guest_alloc(256 << 10);
+    uint32_t stack = guest_alloc(STACK);
     tls = guest_alloc(256);                                      /* the stack protector reads tls + 40 */
     if (!p || !guest_table || !stack || !tls) return 0;
     guest_base = ((uint32_t)(uintptr_t)p + 4095) & ~4095u;       /* adrp works in 4 KiB pages */
-    memcpy((void *)(uintptr_t)guest_base, guest_image, guest_image_size);
-    for (uint32_t i = 0; i < guest_reloc_count; i++)
-        stu64(guest_base + guest_relocs[i].at, GUEST(guest_relocs[i].target));
+    memcpy((void *)(uintptr_t)guest_base, guest_image, guest_image_bytes);
     for (uint32_t i = 0; i < guest_fn_count; i++) guest_table[guest_fns[i].va >> 2] = guest_fns[i].fn;
-    stack_top = stack + (256 << 10) - 64;
+    bound = calloc(guest_import_count + 1, sizeof *bound);
+    if (!bound) return 0;
+    for (uint32_t k = 0; k < guest_import_count; k++) {
+        bound[k] = guest_find_import(guest_imports[k].name);
+        guest_table[(guest_import_base >> 2) + 4 * k] = guest_imports[k].stub;
+    }
+    for (uint32_t i = 0; i < guest_reloc_count; i++) {
+        uint32_t t = guest_relocs[i].target, k = (t - guest_import_base) / 16;
+        int absent = t >= guest_import_base && k < guest_import_count && guest_imports[k].kind == 2 && !bound[k];
+        stu64(guest_base + guest_relocs[i].at, absent ? 0 : GUEST(t));   /* the guest tests optional ones for NULL */
+    }
+    stack_top = stack + STACK - 64;
+    for (uint32_t k = 0; k < guest_init_count; k++) {            /* the library's constructors */
+        uint32_t f = ldu32(guest_base + guest_init_at + 8 * k);
+        Ctx c;
+        memset(&c, 0, sizeof c);
+        c.x[31] = stack_top;
+        c.tls = tls;
+        if (f && f != 0xffffffffu) guest_call(&c, f);
+    }
     return 1;
 }
 
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args) {
     for (uint32_t i = 0; i < guest_fn_count; i++) {
-        if (strcmp(guest_fns[i].name, name)) continue;
+        if (!guest_fns[i].name || strcmp(guest_fns[i].name, name)) continue;
         Ctx c;
         memset(&c, 0, sizeof c);
         for (int k = 0; k < nargs; k++) c.x[k] = args[k];

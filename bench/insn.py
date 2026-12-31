@@ -7,9 +7,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROUNDS, SIZE = 96, 224            # q0-q3, x1-x4, nzcv, 128 bytes of memory at x5
 
 T = []
-def add(s, **kw):
+def add(form, **kw):
     """'op v0.{a}, v1.{a}' over every value of each keyword"""
-    out = [s]
+    out = [form]
     for k, vs in kw.items():
         out = [o.replace("{" + k + "}", v) for o in out for v in vs.split()]
     T.extend(out)
@@ -24,10 +24,13 @@ add("{o} v0.{a}, v1.{a}", o="mvn cnt rev16 rev32 rev64 mov", a=BYTES)
 add("rev32 v0.{a}, v1.{a}", a="8h 4h"); add("rev64 v0.{a}, v1.{a}", a="8h 4h 4s 2s")
 add("clz v0.{a}, v1.{a}", a=NARROW)
 add("{o} v0.{a}, v1.{a}, #0", o="cmeq cmgt cmge cmlt cmle", a=INT)
+add("{s}{o} v0.{a}, v1.{a}, v2.{a}", s="u s", o="hadd rhadd hsub abd aba qadd qsub", a=NARROW)
+add("{o} v0.{a}, v1.{a}, v2.{a}", o="sqdmulh sqrdmulh", a="8h 4h 4s 2s"); add("{o} v0.8h, v1.8h, v2.h[2]", o="sqdmulh sqrdmulh")
 for a, b in (("16b", 8), ("8b", 8), ("8h", 16), ("4h", 16), ("4s", 32), ("2s", 32), ("2d", 64)):
     for n in (1, b // 2, b - 1):
         add(f"{{o}} v0.{a}, v1.{a}, #{n}", o="shl ushr sshr usra ssra sli sri")
     add(f"{{o}} v0.{a}, v1.{a}, #{b}", o="ushr sshr usra ssra sri")
+    add(f"{{o}} v0.{a}, v1.{a}, #{{n}}", o="urshr srshr ursra srsra", n=f"1 {b // 2} {b}")
     add(f"dup v0.{a}, {'x' if b == 64 else 'w'}1")
     s = {8: "b", 16: "h", 32: "s", 64: "d"}[b]
     top = 128 // b - 1
@@ -57,7 +60,10 @@ for w, n, n2 in (("8h", "8b", "16b"), ("4s", "4h", "8h"), ("2d", "2s", "4s")):
         T.extend([f"ushll v0.{w}, v1.{n}, #{s}", f"sshll v0.{w}, v1.{n}, #{s}", f"ushll2 v0.{w}, v1.{n2}, #{s}", f"sshll2 v0.{w}, v1.{n2}, #{s}"])
     add(f"{{o}} v0.{n}, v1.{w}", o="xtn sqxtn uqxtn sqxtun"); add(f"{{o}}2 v0.{n2}, v1.{w}", o="xtn sqxtn uqxtn sqxtun")
     T.extend([f"shrn v0.{n}, v1.{w}, #{b // 2}", f"shrn2 v0.{n2}, v1.{w}, #{b}"])
-    T.extend([f"uaddlp v0.{w}, v1.{n2}", f"saddlp v0.{w}, v1.{n2}"])
+    add(f"{{o}} v0.{n}, v1.{w}, v2.{w}", o="addhn subhn raddhn rsubhn"); add(f"{{o}}2 v0.{n2}, v1.{w}, v2.{w}", o="addhn raddhn")
+    add(f"{{o}} v0.{n}, v1.{w}, #{{s}}", o="rshrn uqshrn uqrshrn sqshrn sqrshrn sqshrun sqrshrun" if b < 32 else "rshrn", s=f"1 {b // 2} {b}")
+    add(f"rshrn2 v0.{n2}, v1.{w}, #{b // 2}")
+    T.extend([f"uaddlp v0.{w}, v1.{n2}", f"saddlp v0.{w}, v1.{n2}", f"uadalp v0.{w}, v1.{n2}", f"sadalp v0.{w}, v1.{n2}"])
 for a, s, l in (("16b", "b", "h"), ("8b", "b", "h"), ("8h", "h", "s"), ("4h", "h", "s"), ("4s", "s", "d")):
     add(f"{{o}} {s}0, v1.{a}", o="addv umaxv uminv smaxv sminv"); add(f"{{o}} {l}0, v1.{a}", o="uaddlv saddlv")
 add("{o} v0.{a}, v1.{a}, v2.{a}", o="fadd fsub fmul fdiv fmla fmls fmin fmax fminnm fmaxnm faddp fmaxp fminp fmaxnmp fminnmp fcmeq fcmgt fcmge fabd", a=FL)
@@ -80,7 +86,8 @@ for f in "sd":
     T.append(f"fcmp {f}1, #0.0; fcsel {f}0, {f}2, {f}3, gt")
 T.extend(["fcvt d0, s1", "fcvt s0, d1", "fcvt s0, d1; fmov x1, d0", "fmov s0, w1; mov x2, v0.d[1]"])
 # loads and stores; x5 points at 128 bytes, x6 is a small index
-T.extend("""ldr q0, [x5, #16]|str q1, [x5, #32]|ldur q0, [x5, #3]|stur q1, [x5, #7]|ldp q0, q1, [x5, #32]|stp q1, q2, [x5, #16]|ldr q0, [x5], #16; sub x1, x5, x0
+T.extend("""adds x1, x1, x2; adcs x3, x3, x4; adc x1, x1, xzr|adcs w1, w2, w3; cset w2, vs|sbcs x1, x2, x3; cset w2, hi|subs w1, w1, w2; sbcs w3, w3, w4; cset w2, lt|ngcs x1, x2; cset w2, mi|fmov v0.d[1], x1|fmov x1, v1.d[1]
+ldr q0, [x5, #16]|str q1, [x5, #32]|ldur q0, [x5, #3]|stur q1, [x5, #7]|ldp q0, q1, [x5, #32]|stp q1, q2, [x5, #16]|ldr q0, [x5], #16; sub x1, x5, x0
 str q1, [x5, #16]!; sub x1, x5, x0|ldr b0, [x5, #5]|ldr h0, [x5, #6]|str b1, [x5, #5]|str h1, [x5, #6]|ldr s0, [x5, #4]|ldr d0, [x5, x6, lsl #3]|ldr q0, [x5, x6, lsl #4]
 ldp d0, d1, [x5], #16; sub x1, x5, x0|stp s1, s2, [x5, #8]|ldnp q0, q1, [x5]|stnp x1, x2, [x5]|ldp s0, s1, [x5, #4]|ldr s0, [x5, w6, uxtw #2]
 ld1 {v0.16b}, [x5]|ld1 {v0.4s, v1.4s}, [x5]|ld1 {v0.8h, v1.8h, v2.8h}, [x5], #48; sub x1, x5, x0|ld1 {v0.2s}, [x5]|st1 {v1.8h}, [x5]|st1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x5]|st1 {v1.8b}, [x5], #8; sub x1, x5, x0
@@ -111,8 +118,8 @@ def main():
         if r.returncode:
             sys.exit(r.stderr.decode()[:2000])
         # which forms does the translator refuse?
-        r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", p("t.so"), "-o", p("t.c"))
-        refused = dict(re.findall(r"^t(\d+): (.*)$", r.stderr.decode(), re.M))
+        r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", p("t.so"), "-o", p("t.c"))
+        refused = dict(re.findall(r"^  stub t(\d+): (.*)$", r.stderr.decode(), re.M))
         for k in refused:
             print(f"not translated: {pick[int(k)]}")
         if refused:
@@ -123,7 +130,7 @@ def main():
             blocks = re.split(r"(?=^\.globl )", text, flags=re.M)
             open(p("t.s"), "w").write(blocks[0] + "".join(b for k, b in enumerate(blocks[1:]) if str(k) not in refused) + "\n")
             sh("clang", "--target=aarch64-linux-android21", "-nostdlib", "-shared", "-fuse-ld=lld", p("t.s"), "-o", p("t.so"))
-            r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", p("t.so"), "-o", p("t.c"))
+            r = sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", p("t.so"), "-o", p("t.c"))
             ids = [k for k in range(len(pick)) if str(k) not in refused]
         else:
             ids = list(range(len(pick)))
@@ -154,7 +161,7 @@ int main(void) {{ if (!guest_load()) return 2; uint32_t m = guest_alloc(SIZE); u
   for (unsigned k = 0; k < {len(ids)}; k++) for (int r = 0; r < {ROUNDS}; r++) {{ uint64_t a = m; fill(b, r); guest_run(n[k], 1, &a); fwrite(b, 1, SIZE, stdout); }} return 0; }}""")
         for c in (["clang", "--target=aarch64-linux-gnu", "-ffreestanding", "-O1", "-static", "-nostdlib", "-fuse-ld=lld", p("arm.c"), p("t.s"), "-o", p("arm")],
                   ["powerpc-linux-gnu-gcc", "-std=gnu11", "-O2", "-w", "-ffp-contract=off", f"-I{ROOT}/runtime", "-static", p("t.c"), p("ppc.c"),
-                   f"{ROOT}/runtime/guest.c", "-o", p("ppc"), "-lm"]):
+                   f"{ROOT}/runtime/guest.c", f"{ROOT}/runtime/imports.c", "-o", p("ppc"), "-lm"]):
             r = sh(*c)
             if r.returncode:
                 sys.exit(r.stderr.decode()[:3000])

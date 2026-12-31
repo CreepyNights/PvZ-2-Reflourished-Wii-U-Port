@@ -1,4 +1,6 @@
 build/
+out/
+image.bin
 *.lst
 __pycache__/
 *.apk

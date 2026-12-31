@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """The C library stand-ins against a real one: bench/libc_guest.c runs as an ARM64 program with Linux's own
-libc and zlib, and recompiled for PowerPC with runtime/. Every line they write must be the same.
+libc, threads and zlib, and recompiled for PowerPC with runtime/. Every line they write must be the same.
 Needs gcc-aarch64-linux-gnu. Leaves build/libc/expected.txt for the console's version of the test."""
 import concurrent.futures as cf, glob, hashlib, io, os, shutil, subprocess, sys, tarfile, tempfile, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W = os.path.join(ROOT, "build", "libc")
 ZLIB = "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
 SHA = "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
-RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz"]
+RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads"]
 
 
 def sh(*c):
@@ -32,7 +32,7 @@ def zlib():
 def main():
     os.makedirs(W, exist_ok=True)
     z, g = zlib(), f"{ROOT}/bench/libc_guest.c"
-    sh("clang", "--target=aarch64-linux-android30", "-ffreestanding", "-fno-builtin", "-O1", "-w", "-fPIC", "-fvisibility=hidden",
+    sh("clang", "--target=aarch64-linux-android30", "-ffreestanding", "-fno-builtin", "-O1", "-w", "-mno-outline-atomics", "-fPIC", "-fvisibility=hidden",
        "-nostdlib", "-shared", "-fuse-ld=lld", g, "-o", f"{W}/guest.so")
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", f"{W}/guest.so", "-o", f"{W}/libc_a64.c").strip())
     ppc, arm = "powerpc-linux-gnu-gcc", "aarch64-linux-gnu-gcc"
@@ -40,7 +40,7 @@ def main():
     zs = [(cc, "-O2", "-w", "-DHAVE_UNISTD_H", "-c", s, "-o", f"{W}/{a}_{os.path.basename(s)}.o") for cc, a in ((ppc, "ppc"), (arm, "arm")) for s in glob.glob(f"{z}/*.c")]
     jobs = zs + [(*P, "-Wall", "-Wextra", "-Wno-misleading-indentation", "-c", f"{ROOT}/runtime/{n}.c", "-o", f"{W}/ppc_{n}.o") for n in RUNTIME]
     jobs += [(*P, "-w", "-c", s, "-o", f"{W}/ppc_{os.path.basename(s)}.o") for s in (f"{W}/libc_a64.c", f"{ROOT}/bench/libc_main.c")]
-    jobs += [(arm, "-DORACLE", "-O1", "-fno-builtin", "-w", "-c", g, "-o", f"{W}/arm_guest.o")]
+    jobs += [(arm, "-DORACLE", "-O1", "-fno-builtin", "-w", "-mno-outline-atomics", "-c", g, "-o", f"{W}/arm_guest.o")]
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
         list(ex.map(lambda j: sh(*j), jobs))
     for cc, a in ((ppc, "ppc"), (arm, "arm")):

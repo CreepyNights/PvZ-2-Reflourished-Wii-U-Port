@@ -10,7 +10,7 @@ CFLAGS  := -std=gnu11 -O2 -Wall -Wno-unused-label -Wno-misleading-indentation -f
 LDFLAGS := $(MACHDEP) $(RPXSPECS) -Wl,--gc-sections
 LIBPATHS := -L$(WUT_ROOT)/lib -L$(PORTLIBS_PATH)/ppc/lib
 LIBS    := -lz -lwut -lm
-RUNTIME := guest.o imports.o libc_text.o libc_file.o libc_sys.o libz.o
+RUNTIME := guest.o imports.o libc_text.o libc_file.o libc_sys.o libz.o threads.o
 BENCH   := $(addprefix $(O)/,main.o kernels.o kernels_a64.o $(RUNTIME))
 LIBC    := $(addprefix $(O)/,libc.o libc_a64.o $(RUNTIME))
 LD      := $(CC)

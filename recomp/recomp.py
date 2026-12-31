@@ -540,8 +540,12 @@ class Fn:
             rel = "RELEASE; " if x[2] else ""
             return f"{rel}{{ int ok_ = ex_a == {a} && stx{sz}(ex_a, ex_v, {self.rd(i, o[1].reg)}); ex_a = 0; {self.wr(i, o[0].reg, '!ok_')} }}"
         if m in LOADS and m[2:4] in ("ar", "ap"):
+            if not LOADS[m] and self.width(i, 0) == 64:
+                return self.wr(i, o[0].reg, f"ldx64({self.mem(i, 1)[0]})") + " ACQUIRE;"
             return self.load(i, o[0].reg, LOADS[m], self.mem(i, 1)[0]) + " ACQUIRE;"
         if m in STORES and m[2:4] == "lr":
+            if not STORES[m] and self.width(i, 0) == 64:
+                return f"RELEASE; stl64({self.mem(i, 1)[0]}, {self.rd(i, o[0].reg)}); __atomic_thread_fence(__ATOMIC_SEQ_CST);"
             return "RELEASE; " + self.store(i, o[0].reg, STORES[m], self.mem(i, 1)[0]) + " __atomic_thread_fence(__ATOMIC_SEQ_CST);"
 
         if m in LOADS:

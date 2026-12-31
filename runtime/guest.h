@@ -179,11 +179,22 @@ static inline int64_t g_absdiff(int64_t a, int64_t b) { return a > b ? a - b : b
 static inline int64_t g_sat(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* Load/store-exclusive: the store is a compare-and-swap against the value the load read. A 32-bit CPU
- * has no 64-bit swap, so those take a lock; plain 64-bit stores to the same address do not. */
+ * has no 64-bit swap, so those take a lock, as ordered 64-bit stores do; plain ones to the same address
+ * do not, and are two stores. */
 #define ACQUIRE __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #define RELEASE __atomic_thread_fence(__ATOMIC_RELEASE)
+void host_relax(unsigned n);                                     /* the n-th time a lock was found taken */
 int guest_cas32(uint32_t *p, uint32_t want, uint32_t v);         /* host byte order */
-uint64_t ldx64(uint32_t a);
+static inline uint64_t ldx64(uint32_t a) {                       /* both halves at once: only the FPU can */
+#ifdef __powerpc__
+    union { double d; uint64_t u; } v;
+    __asm__("lfd%U1%X1 %0,%1" : "=d"(v.d) : "m"(*PTR(uint64_t, a)));
+    return __builtin_bswap64(v.u);
+#else
+    return ldu64(a);
+#endif
+}
+void stl64(uint32_t a, uint64_t v);                              /* store-release */
 int stx64(uint32_t a, uint64_t want, uint64_t v);
 static inline uint32_t ldx32(uint32_t a) { return ldu32(a); }
 static inline uint32_t ldx16(uint32_t a) { return ldu16(a); }

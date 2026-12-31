@@ -46,7 +46,7 @@ static void printing(void) {
     fmt("%p %20p %-20p", (void *)0x12345678, (void *)0xabcd, (void *)0xff);
     static const char *const reals[] = { "%f", "%.0f", "%10.3f", "%-12.1fx", "%+e", "%.3E", "%g", "%.10g", "%#g", "%G", "%a", "%010.2f", "%.15g", "%.40f", "% .3f" };
     static const double d[] = { 0.0, -0.0, 1.0, -1.5, 0.1, 1e100, 1.7976931348623157e308, 5e-324, 123456789.125, 2.5, 1.0 / 3, 1e-5, __builtin_inf(), -__builtin_inf(), __builtin_nan("") };
-    for (int i = 0; i < 15; i++) for (int k = 0; k < 15; k++) fmt(reals[i], d[k]);
+    for (int i = 0; i < 15; i++) for (int k = 0; k < 15; k++) if (i != 10 || k != 7) fmt(reals[i], d[k]);   /* %a of a denormal: two right answers */
     fmt("%s|%10s|%-10s|%.2s|%10.3s|%c%c|%%|%5c|%-5c", "hola", "a", "b", "xyz", "abcdef", 'O', 'K', 'r', 'l');
     fmt("%*d|%-*d|%.*f|%*s|%.*s", 6, 42, 6, 42, 3, 3.14159, -8, "neg", 2, "cut");
     fmt("%ls|%8.3ls|%lc", L"ancho ñ€😀", L"añb", (u32)0x20ac);
@@ -125,7 +125,64 @@ __attribute__((visibility("default"))) const char *libc_test(const char *where) 
     char *all = o = malloc(4 << 20); root = where; setlocale(6, "C.UTF-8");
     put("== printf\n"); printing(); put("== scanf\n"); scanning(); put("== strings\n"); strings(); put("== files\n"); filing(); put("== time\n"); timing(); put("== zlib\n"); zipping(); return all;
 }
+/* ---- threads: every answer is the same however the threads are interleaved */
+typedef unsigned long T; typedef struct { long v[10]; } O;           /* room for any of the library's objects */
+E int pthread_create(T *, const void *, void *(*)(void *), void *), pthread_join(T, void **), pthread_detach(T), pthread_equal(T, T), pthread_once(void *, void (*)(void)), sched_yield(void), usleep(u32); E T pthread_self(void); E void pthread_exit(void *) __attribute__((noreturn));
+E int pthread_mutex_init(O *, const void *), pthread_mutex_lock(O *), pthread_mutex_trylock(O *), pthread_mutex_unlock(O *), pthread_mutexattr_init(O *), pthread_mutexattr_settype(O *, int);
+E int pthread_cond_init(O *, const void *), pthread_cond_wait(O *, O *), pthread_cond_timedwait(O *, O *, const long *), pthread_cond_signal(O *), pthread_cond_broadcast(O *);
+E int pthread_rwlock_init(O *, const void *), pthread_rwlock_rdlock(O *), pthread_rwlock_wrlock(O *), pthread_rwlock_unlock(O *), pthread_key_create(u32 *, void (*)(void *)), pthread_key_delete(u32), pthread_setspecific(u32, const void *); E void *pthread_getspecific(u32);
+E int sem_init(O *, int, u32), sem_post(O *), sem_wait(O *), sem_trywait(O *), sem_timedwait(O *, const long *), sem_getvalue(O *, int *), clock_gettime(int, long *), pthread_attr_init(O *), pthread_attr_setdetachstate(O *, int), pthread_attr_setstacksize(O *, size_t); E long syscall(long, ...);
+#define N 6
+static O mu, cv, cv2, rw, sem, done; static long total, big64, pairs[2], ring[8]; static u32 n32, head, len, key, key2, dtors, onces, turn; static unsigned short n16; static u8 n8[4]; static volatile int spin, bad; static O once;
+static void run(void *(*f)(void *), int n) { T t[8]; for (long i = 0; i < n; i++) if (pthread_create(&t[i], 0, f, (void *)i)) put("no thread\n"); for (int i = 0; i < n; i++) pthread_join(t[i], 0); }
+static void later(long *t, long ms) { clock_gettime(0, t); t[1] += ms * 1000000; t[0] += t[1] / 1000000000; t[1] %= 1000000000; }
+static long since(const long *t) { long n[2]; clock_gettime(1, n); return (n[0] - t[0]) * 1000 + (n[1] - t[1]) / 1000000; }
+static void *f_mutex(void *a) { (void)a; for (int i = 0; i < 3000; i++) { pthread_mutex_lock(&mu); total = total + 1; if (!(i % 500)) sched_yield(); pthread_mutex_unlock(&mu); } return 0; }
+static void *f_atomic(void *a) {
+    for (int i = 0; i < 4000; i++) {
+        __atomic_fetch_add(&n32, 3, 5); __atomic_fetch_add(&big64, 0x100000001l, 5); __atomic_fetch_add(&n16, 1, 5); __atomic_fetch_add(&n8[(long)a & 3], 1, 5);
+        long o = __atomic_load_n(&pairs[0], 2); while (!__atomic_compare_exchange_n(&pairs[0], &o, o + 0x200000003l, 0, 4, 2)) { }
+        __atomic_store_n(&pairs[1], ((long)a << 32 | (long)a) * 0x01010101l, 3); long r = __atomic_load_n(&pairs[1], 2); if ((u32)r != (u32)(r >> 32)) bad++;   /* never half of one and half of another */
+        while (__atomic_exchange_n(&spin, 1, 2)) sched_yield(); total += 2; __atomic_store_n(&spin, 0, 3);
+    }
+    return 0;
+}
+static void *f_queue(void *a) {
+    long sum = 0;
+    if ((long)a < 2) { for (int i = 1; i <= 2000; i++) { pthread_mutex_lock(&mu); while (len == 8) pthread_cond_wait(&cv, &mu); ring[(head + len++) % 8] = i; pthread_cond_signal(&cv2); pthread_mutex_unlock(&mu); } return 0; }
+    for (;;) { pthread_mutex_lock(&mu); while (!len) pthread_cond_wait(&cv2, &mu); long v = ring[head % 8]; if (v < 0) { total += sum; pthread_mutex_unlock(&mu); return 0; } head++; len--; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); sum += v; }
+}
+static void *f_end(void *a) { (void)a; f_queue((void *)0); f_queue((void *)1); pthread_mutex_lock(&mu); while (len) { pthread_mutex_unlock(&mu); sched_yield(); pthread_mutex_lock(&mu); } ring[head % 8] = -1; len = 1; pthread_cond_broadcast(&cv2); pthread_mutex_unlock(&mu); return 0; }
+static void *f_rw(void *a) { for (int i = 0; i < 1500; i++) if ((long)a < 2) { pthread_rwlock_wrlock(&rw); pairs[0]++; pairs[1]++; pthread_rwlock_unlock(&rw); } else { pthread_rwlock_rdlock(&rw); if (pairs[0] != pairs[1]) bad++; pthread_rwlock_unlock(&rw); } return 0; }
+static void *f_turns(void *a) { for (int i = 0; i < 200; i++) { pthread_mutex_lock(&mu); while (turn % N != (u32)(long)a) pthread_cond_wait(&cv, &mu); total = total * 31 + (long)a; turn++; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); } return 0; }
+static void end1(void *v) { __atomic_fetch_add(&dtors, (u32)(long)v, 5); if ((long)v == 5) pthread_setspecific(key, (void *)100); }
+static void first_time(void) { usleep(3000); onces++; }
+static void *f_keys(void *a) { pthread_once(&once, first_time); if (onces != 1) bad++; if (pthread_getspecific(key)) bad++; pthread_setspecific(key, (char *)a + 1); pthread_setspecific(key2, (char *)a + 50); sched_yield(); if (pthread_getspecific(key) != (char *)a + 1) bad++; return 0; }
+static void deep(long n) { char room[256]; memset(room, (int)n, 256); if (!n) pthread_exit((void *)(long)(77 + room[9])); deep(n - 1); total += room[3]; }
+static void *f_exit(void *a) { deep((long)a); return 0; }
+static void *f_alloc(void *a) { u32 s = (u32)(long)a + 1; u8 *p[16] = { 0 }; for (int i = 0; i < 3000; i++) { u32 k = rnd(&s) % 16; if (p[k]) { if (p[k][5] != (u8)(k + (long)a)) bad++; free(p[k]); } p[k] = malloc(8 + rnd(&s) % 900); p[k][5] = (u8)(k + (long)a); } for (int k = 0; k < 16; k++) free(p[k]); return 0; }
+static void *f_loose(void *a) { usleep(2000); sem_post(a); return 0; }
+static void *f_try(void *a) { (void)a; return (void *)(long)(pthread_mutex_trylock(&mu) * 1000 + pthread_mutex_unlock(&done)); }
+static void *f_errno(void *a) { ERR = (int)(long)a; for (int i = 0; i < 20; i++) sched_yield(); if (ERR != (int)(long)a) bad++; return 0; }
+static void *f_futex(void *a) { (void)a; for (int i = 0; i < 500; i++) { while (__atomic_load_n(&n32, 2) != 1) syscall(98, &n32, 128, 0, 0, 0, 0); total++; __atomic_store_n(&n32, 0, 3); syscall(98, &n32, 129, 1, 0, 0, 0); } return 0; }
+
+__attribute__((visibility("default"))) const char *thread_test(void) {
+    char *all = o = malloc(1 << 16); O ma, at_; void *res; T t; long ts[2], t0[2]; int r, v; put("== threads\n");
+    pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); pthread_cond_init(&cv2, 0); pthread_rwlock_init(&rw, 0); sem_init(&sem, 0, 0);
+    run(f_mutex, N); fmt("mutex %ld", total); total = 0; run(f_atomic, N); fmt("atomic %u %lx %u %u %u %lx %ld %d", n32, big64, n16, n8[0], n8[3], pairs[0], total, bad);
+    total = 0; { T w[4]; for (long i = 0; i < 3; i++) pthread_create(&w[i], 0, f_queue, (void *)2); pthread_create(&w[3], 0, f_end, 0); for (int i = 0; i < 4; i++) pthread_join(w[i], 0); } fmt("queue %ld", total);
+    pairs[0] = pairs[1] = 0; run(f_rw, N); fmt("rwlock %ld %d", pairs[0], bad); total = 0; run(f_turns, N); fmt("turns %lx %u", total, turn);
+    fmt("keys %d %d", pthread_key_create(&key, end1), pthread_key_create(&key2, 0)); run(f_keys, N); fmt("%u %u %d", dtors, onces, bad); fmt("%d %d %d", pthread_key_delete(key), pthread_setspecific(key, &t), pthread_getspecific(key2) == 0);
+    pthread_create(&t, 0, f_exit, (void *)40); r = pthread_join(t, &res); fmt("exit %d %ld", r, (long)res); run(f_alloc, N); fmt("malloc %d", bad); run(f_errno, N); fmt("errno %d", bad);
+    pthread_mutexattr_init(&ma); pthread_mutexattr_settype(&ma, 1); pthread_mutex_init(&mu, &ma); r = pthread_mutex_lock(&mu) + pthread_mutex_lock(&mu) + pthread_mutex_trylock(&mu); pthread_mutexattr_settype(&ma, 2); pthread_mutex_init(&done, &ma); v = pthread_mutex_lock(&done); fmt("types %d %d %d", r, v, pthread_mutex_lock(&done));
+    pthread_create(&t, 0, f_try, 0); pthread_join(t, &res); fmt("%ld", (long)res); pthread_mutex_unlock(&mu); pthread_mutex_unlock(&mu); pthread_create(&t, 0, f_try, 0); pthread_join(t, &res); fmt("%ld", (long)res); r = pthread_mutex_unlock(&mu); fmt("%d %d", r, pthread_mutex_unlock(&mu));
+    pthread_mutex_init(&mu, 0); pthread_mutex_lock(&mu); clock_gettime(1, t0); later(ts, 60); r = 0; while (!r) r = pthread_cond_timedwait(&cv, &mu, ts); long ms = since(t0); fmt("timed %d %d %d", r, ms >= 55, ms < 2000); pthread_mutex_unlock(&mu);
+    clock_gettime(1, t0); later(ts, 40); r = sem_timedwait(&sem, ts); v = ERR; ms = since(t0); fmt("%d %d %d %d", r, v, ms >= 35, ms < 2000); r = sem_trywait(&sem); fmt("%d %d", r, ERR); later(ts, 5000); sem_post(&sem); fmt("%d", sem_timedwait(&sem, ts));
+    pthread_attr_init(&at_); pthread_attr_setdetachstate(&at_, 1); pthread_attr_setstacksize(&at_, 65536); for (int k = 0; k < 40; k++) { r = pthread_create(&t, k & 1 ? &at_ : 0, f_loose, &sem); if (r) put("no thread\n"); else if (!(k & 1)) pthread_detach(t); if (k % 8 == 7) for (int q = 0; q < 8; q++) sem_wait(&sem); } sem_getvalue(&sem, &v); fmt("detached %d", v);
+    n32 = 0; total = 0; pthread_create(&t, 0, f_futex, 0); for (int i = 0; i < 500; i++) { __atomic_store_n(&n32, 1, 3); syscall(98, &n32, 129, 1, 0, 0, 0); while (__atomic_load_n(&n32, 2)) syscall(98, &n32, 128, 1, 0, 0, 0); } pthread_join(t, 0); fmt("futex %ld", total);
+    ts[0] = 0; ts[1] = 20000000; r = (int)syscall(98, &n32, 128, 0, ts, 0, 0); v = ERR; fmt("%d %d", r, v); r = (int)syscall(98, &n32, 128, 7, 0, 0, 0); fmt("%d %d", r, ERR); fmt("%d", pthread_equal(pthread_self(), pthread_self()) != 0); return all;
+}
 #ifdef ORACLE
 E int puts(const char *);
-int main(int c, char **v) { (void)c; puts(libc_test(v[1])); return 0; }
+int main(int c, char **v) { (void)c; puts(libc_test(v[1])); puts(thread_test()); return 0; }
 #endif

@@ -14,7 +14,7 @@ build/libkernels.so: bench/kernels.c
 build/kernels_a64.c: build/libkernels.so recomp/recomp.py recomp/neon.py
 	python3 recomp/recomp.py translate --strict $< -o $@
 
-RUNTIME := $(addprefix runtime/,guest.c imports.c libc_text.c libc_file.c libc_sys.c libz.c)
+RUNTIME := $(addprefix runtime/,guest.c imports.c libc_text.c libc_file.c libc_sys.c libz.c threads.c)
 build/test-ppc: build/kernels_a64.c $(RUNTIME) runtime/guest.h runtime/host.h bench/kernels.c bench/kernels.h bench/test.c
 	powerpc-linux-gnu-gcc $(OPT) -Wall -Wextra -Wno-unused-label -Wno-misleading-indentation -DNO_ZLIB -static -o $@ build/kernels_a64.c $(RUNTIME) bench/kernels.c bench/test.c -lm
 

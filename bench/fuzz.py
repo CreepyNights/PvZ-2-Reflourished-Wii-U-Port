@@ -110,7 +110,7 @@ def run(seed):
         if r.returncode:
             return seed, "skip " + r.stderr.splitlines()[0]
         r = sh("powerpc-linux-gnu-gcc", "-std=gnu11", "-O2", "-w", "-ffp-contract=off", f"-I{ROOT}/runtime", "-static",
-               p("g.c"), p("f.c"), p("m.c"), *[f"{ROOT}/runtime/{n}.c" for n in ("guest", "imports", "libc_text", "libc_file", "libc_sys", "libz")], "-DNO_ZLIB", "-o", p("t"), "-lm")
+               p("g.c"), p("f.c"), p("m.c"), *[f"{ROOT}/runtime/{n}.c" for n in ("guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads")], "-DNO_ZLIB", "-o", p("t"), "-lm")
         if r.returncode:
             return seed, "BUILD " + r.stderr[-300:]
         r = sh("qemu-ppc", p("t"))

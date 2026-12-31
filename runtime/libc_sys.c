@@ -88,8 +88,8 @@ I(ctime) {
 /* ---- environment */
 static struct { char *name; uint32_t value; } env[32];
 static int env_at(const char *n) { for (int k = 0; k < 32; k++) if (env[k].name && !strcmp(env[k].name, n)) return k; return -1; }
-I(getenv) { int k = env_at(S(0)); RET(k < 0 ? 0 : env[k].value); }
-I(setenv) {
+I(getenv) { host_lock(); int k = env_at(S(0)); RET(k < 0 ? 0 : env[k].value); host_unlock(); }
+static void set_env(Ctx *c) {
     int k = env_at(S(0));
     if (!*S(0) || strchr(S(0), '=')) { host_errno_linux(22); RETI(-1); return; }
     if (k >= 0 && !X(2)) { RETI(0); return; }
@@ -101,7 +101,8 @@ I(setenv) {
     env[k].value = v;                                                /* the old text stays: someone may hold it */
     RETI(0);
 }
-I(unsetenv) { int k = env_at(S(0)); if (k >= 0) { free(env[k].name); env[k].name = 0; } RETI(0); }
+I(setenv) { host_lock(); set_env(c); host_unlock(); }
+I(unsetenv) { host_lock(); int k = env_at(S(0)); if (k >= 0) { free(env[k].name); env[k].name = 0; } host_unlock(); RETI(0); }
 
 /* ---- locale: always "C", with UTF-8 characters, as on Android */
 I(setlocale) { const char *n = X(1) ? S(1) : ""; if (*n && strcmp(n, "C") && strcmp(n, "POSIX") && !strstr(n, "UTF-8")) RET(0); else RETP("C"); }
@@ -158,7 +159,8 @@ static uint64_t dice = 1;
 I(srand) { dice = X(0); }
 I(rand) { dice = dice * 6364136223846793005ull + 1; RETI(dice >> 33); }   /* 0 to 2^31 - 1; not Android's sequence */
 I(syscall) {
-    if (X(0) == 178) { RETI(1000); return; }                         /* gettid */
+    if (X(0) == 178) { RETI(thread_id(c)); return; }                 /* gettid */
+    if (X(0) == 98 && guest_futex(c)) return;
     fprintf(stderr, "syscall %u refused\n", (unsigned)X(0));
     host_errno_linux(38); RETL(-1);
 }
@@ -193,7 +195,7 @@ const HostFn host_sys[] = {
     F(gmtime_r), F(gmtime), { "localtime_r", i_gmtime_r }, { "localtime", i_gmtime }, F(timegm), { "mktime", i_timegm }, F(strftime), { "strftime_l", i_strftime }, F(ctime),
     F(getenv), F(setenv), F(unsetenv), F(setlocale), F(newlocale), { "uselocale", i_newlocale }, { "freelocale", i_nothing }, F(localeconv),
     F(__android_log_print), F(__android_log_write), F(syslog), { "openlog", i_nothing }, { "closelog", i_nothing }, F(android_set_abort_message),
-    F(raise), F(exit), F(_exit), F(getpid), { "gettid", i_getpid }, F(getppid), F(sysconf), F(getauxval), F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
+    F(raise), F(exit), F(_exit), F(getpid), F(getppid), F(sysconf), F(getauxval), F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
     F(select), F(poll), F(__FD_SET_chk), F(__FD_ISSET_chk), F(dlerror), F(gai_strerror), F(getaddrinfo), { "getnameinfo", i_getaddrinfo }, { "freeaddrinfo", i_nothing },
     ZERO(geteuid), ZERO(getpwnam), ZERO(getpwuid), ZERO(getpwuid_r), ZERO(getgrgid), ZERO(getgrnam), ZERO(gethostbyname), ZERO(if_nametoindex),
     ZERO(inet_pton), ZERO(inet_ntop), ZERO(dlopen), ZERO(dlsym), ZERO(dlclose), ZERO(dl_iterate_phdr), ZERO(signal), ZERO(sigaction), ZERO(sigprocmask), ZERO(sigfillset), ZERO(sigdelset),

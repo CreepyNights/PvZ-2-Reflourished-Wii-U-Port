@@ -24,13 +24,21 @@ int guest_cas32(uint32_t *p, uint32_t want, uint32_t v) {
 #endif
 
 static uint32_t lock64;
-static void lock(void) { while (!guest_cas32(&lock64, 0, 1)) { } ACQUIRE; }
+static void lock(void) { for (unsigned n = 0; !guest_cas32(&lock64, 0, 1);) host_relax(++n); ACQUIRE; }
 static void unlock(void) { RELEASE; __atomic_store_n(&lock64, 0, __ATOMIC_RELEASE); }
-uint64_t ldx64(uint32_t a) { lock(); uint64_t v = ldu64(a); unlock(); return v; }
+static void put64(uint32_t a, uint64_t v) {                      /* readers do not take the lock */
+#ifdef __powerpc__
+    union { double d; uint64_t u; } t = { .u = __builtin_bswap64(v) };
+    __asm__("stfd%U0%X0 %1,%0" : "=m"(*PTR(uint64_t, a)) : "d"(t.d));
+#else
+    stu64(a, v);
+#endif
+}
+void stl64(uint32_t a, uint64_t v) { lock(); put64(a, v); unlock(); }
 int stx64(uint32_t a, uint64_t want, uint64_t v) {
     lock();
-    int ok = ldu64(a) == want;
-    if (ok) stu64(a, v);
+    int ok = ldx64(a) == want;
+    if (ok) put64(a, v);
     unlock();
     return ok;
 }
@@ -65,6 +73,7 @@ int guest_load(void) {
     uint32_t stack = guest_alloc(STACK);
     tls = guest_alloc(256);                                      /* the stack protector reads tls + 40 */
     if (!p || !guest_table || !stack || !tls) return 0;
+    threads_init(tls, stack, STACK);
     guest_base = ((uint32_t)(uintptr_t)p + 4095) & ~4095u;       /* adrp works in 4 KiB pages */
     memcpy((void *)(uintptr_t)guest_base, guest_image, guest_image_bytes);
     for (uint32_t i = 0; i < guest_fn_count; i++) guest_table[guest_fns[i].va >> 2] = guest_fns[i].fn;

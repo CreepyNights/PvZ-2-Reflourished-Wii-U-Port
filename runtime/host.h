@@ -16,8 +16,8 @@
 #define F(name) { #name, i_##name }
 #define FF(name) F(name), F(name##f)
 typedef struct { const char *name; void (*fn)(Ctx *); } HostFn;
-extern const HostFn *const host_core, host_text[], host_file[], host_sys[], host_zlib[];
-extern const unsigned host_core_count, host_text_count, host_file_count, host_sys_count, host_zlib_count;
+extern const HostFn *const host_core, host_text[], host_file[], host_sys[], host_zlib[], host_threads[];
+extern const unsigned host_core_count, host_text_count, host_file_count, host_sys_count, host_zlib_count, host_threads_count;
 
 uint32_t guest_block(uint32_t size, uint32_t align);             /* the guest's malloc and free */
 void guest_unblock(uint32_t a);
@@ -45,5 +45,10 @@ int errno_linux(int host);                                       /* the numbers 
 uint32_t host_data(const char *name);                            /* variables the guest imports; 0: unknown */
 extern char guest_root[256];                                     /* the folder that is the guest's "/" */
 int host_path(char *out, uint32_t size, const char *guest);      /* 0: too long */
+void threads_init(uint32_t tls, uint32_t stack, uint32_t size);
+uint32_t thread_id(Ctx *c);
+int guest_futex(Ctx *c);                                         /* 0: an operation that is not known */
+void host_lock(void);                                            /* for the tables of files, mappings and variables */
+void host_unlock(void);
 void time_to_guest(uint32_t tm, const void *host_tm);
 #endif

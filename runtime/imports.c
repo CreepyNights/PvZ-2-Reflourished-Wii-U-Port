@@ -96,8 +96,7 @@ I(sincosf) { float v = c->f[0].s; stf32(X(0), sinf(v)); stf32(X(1), cosf(v)); }
 
 I(abort) { (void)c; guest_stop("the guest called abort"); }
 I(stack_chk) { (void)c; guest_stop("the guest's stack was overwritten"); }
-I(zero) { RET(0); }                                              /* one thread: a lock always succeeds */
-I(no_thread) { RETI(11); }                                       /* EAGAIN */
+I(zero) { RET(0); }
 
 static const HostFn table[] = {
     F(malloc), F(calloc), F(realloc), F(free), F(memalign), F(posix_memalign),
@@ -108,9 +107,6 @@ static const HostFn table[] = {
     FF(sqrt), FF(round), FF(pow), FF(fmod), FF(atan2),
     F(modf), F(modff), F(lroundf), F(sincosf),
     F(abort), { "__stack_chk_fail", i_stack_chk }, { "__cxa_finalize", i_zero }, { "__cxa_atexit", i_zero },
-    { "pthread_mutex_init", i_zero }, { "pthread_mutex_lock", i_zero }, { "pthread_mutex_unlock", i_zero },
-    { "pthread_mutex_destroy", i_zero }, { "pthread_cond_init", i_zero }, { "pthread_cond_destroy", i_zero },
-    { "pthread_cond_signal", i_zero }, { "pthread_cond_broadcast", i_zero }, { "pthread_create", i_no_thread },
 };
 
 const HostFn *const host_core = table;
@@ -119,7 +115,7 @@ const unsigned host_core_count = sizeof table / sizeof *table;
 void (*guest_find_import(const char *name))(Ctx *) {
     const struct { const HostFn *t; unsigned n; } all[] = {
         { host_core, host_core_count }, { host_text, host_text_count }, { host_file, host_file_count },
-        { host_sys, host_sys_count }, { host_zlib, host_zlib_count } };
+        { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
     for (unsigned a = 0; a < sizeof all / sizeof *all; a++)
         for (unsigned k = 0; k < all[a].n; k++) if (!strcmp(all[a].t[k].name, name)) return all[a].t[k].fn;
     return 0;

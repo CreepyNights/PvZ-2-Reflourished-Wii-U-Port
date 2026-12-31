@@ -7,5 +7,6 @@ int main(int argc, char **argv) {
     snprintf(guest_root, sizeof guest_root, "%s", argv[1]);
     uint32_t empty = guest_alloc(1);
     puts(PTR(char, guest_run("libc_test", 1, (uint64_t[]){ empty })));
+    puts(PTR(char, guest_run("thread_test", 0, 0)));
     return 0;
 }

@@ -161,7 +161,7 @@ int main(void) {{ if (!guest_load()) return 2; uint32_t m = guest_alloc(SIZE); u
   for (unsigned k = 0; k < {len(ids)}; k++) for (int r = 0; r < {ROUNDS}; r++) {{ uint64_t a = m; fill(b, r); guest_run(n[k], 1, &a); fwrite(b, 1, SIZE, stdout); }} return 0; }}""")
         for c in (["clang", "--target=aarch64-linux-gnu", "-ffreestanding", "-O1", "-static", "-nostdlib", "-fuse-ld=lld", p("arm.c"), p("t.s"), "-o", p("arm")],
                   ["powerpc-linux-gnu-gcc", "-std=gnu11", "-O2", "-w", "-ffp-contract=off", f"-I{ROOT}/runtime", "-static", p("t.c"), p("ppc.c"),
-                   *[f"{ROOT}/runtime/{n}.c" for n in ("guest", "imports", "libc_text", "libc_file", "libc_sys", "libz")], "-DNO_ZLIB", "-o", p("ppc"), "-lm"]):
+                   *[f"{ROOT}/runtime/{n}.c" for n in ("guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads")], "-DNO_ZLIB", "-o", p("ppc"), "-lm"]):
             r = sh(*c)
             if r.returncode:
                 sys.exit(r.stderr.decode()[:3000])

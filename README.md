@@ -28,7 +28,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
 
 En la consola (Aroma): copia `a64bench.wuhb` a `sd:/wiiu/apps/`, ábrelo y espera a "done". El
 resultado queda también en `a64bench.txt`, en la raíz de la SD. `a64libc.wuhb` funciona igual y prueba
-las funciones de texto, archivos, fechas y compresión; su resultado queda en `a64libc.txt`.
+las funciones de texto, archivos, fechas, compresión e hilos; su resultado queda en `a64libc.txt`.
 
 ## Medido
 
@@ -36,8 +36,8 @@ las funciones de texto, archivos, fechas y compresión; su resultado queda en `a
 - `python3 bench/fuzz.py 100` compara programas aleatorios con bucles y llamadas.
 - `python3 bench/realworld.py` recompila dos librerías reales, zstd y libwebp: comprimen y decodifican
   imágenes con resultados idénticos, byte a byte, a los de PC.
-- `python3 bench/libctest.py` ejecuta el mismo programa ARM64 con la libc de Linux y con la de `runtime/`:
-  las 878 líneas que escribe son iguales.
+- `python3 bench/libctest.py` ejecuta el mismo programa ARM64 con la libc y los hilos de Linux y con los de
+  `runtime/`: las 903 líneas que escribe son iguales.
 - `python3 bench/insn.py` compara 1462 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
@@ -67,7 +67,7 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 1. Enlazar una librería tan grande: los saltos de PowerPC alcanzan 32 MiB.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
-4. Importaciones: están texto, números, fechas, memoria, archivos y zlib. Faltan hilos, `setjmp`, sonido,
+4. Importaciones: están texto, números, fechas, memoria, archivos, zlib e hilos. Faltan `setjmp`, sonido,
    gráficos y JNI. La red y los procesos responden siempre con un error.
 5. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
 6. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.

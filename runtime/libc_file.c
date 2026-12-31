@@ -66,7 +66,7 @@ static FILE *file(uint32_t a) {
     if (k >= FILES || blocks[k] != a || !files[k]) guest_stop("a FILE that is not open");
     return files[k];
 }
-static uint32_t file_new(FILE *f) {
+static uint32_t file_add(FILE *f) {
     std_files();
     for (uint32_t k = 3; f && k < FILES; k++) if (!blocks[k]) {
         uint32_t a = guest_block(FSIZE, 16);
@@ -79,15 +79,18 @@ static uint32_t file_new(FILE *f) {
     if (f) { fclose(f); errno = EMFILE; }
     return 0;
 }
+static uint32_t file_new(FILE *f) { host_lock(); uint32_t a = file_add(f); host_unlock(); return a; }
 static void opened(Ctx *c, FILE *f) { uint32_t a = file_new(f); if (!a) host_errno(errno); RET(a); }
 I(fopen) { PATH0(p, 0) opened(c, fopen(p, S(1))); }
 I(fdopen) { opened(c, fdopen((int)X(0), S(1))); }
 I(fclose) {
     FILE *f = file(X(0));
     uint32_t k = ldu32(X(0));
-    int r = fclose(f);
+    host_lock();
     files[k] = 0;
     if (k > 2) { blocks[k] = 0; guest_unblock(X(0)); }
+    host_unlock();
+    int r = fclose(f);
     DONE(r);
 }
 static uint32_t items(Ctx *c, uint32_t *size) {
@@ -296,7 +299,7 @@ I(statvfs) {
 /* ---- mmap: memory of our own, filled from the file. Writes to a shared mapping would be lost, so it is refused. */
 #define MAPS 512
 static struct { uint32_t at, size, left; } maps[MAPS];
-I(mmap) {
+static void map(Ctx *c) {
     uint32_t prot = X(2), fl = X(3), k = 0;
     int fd = (int)X(4);
     if (!c->x[1] || c->x[1] > 0x7ffff000) FAIL(c->x[1] ? 12 : 22);
@@ -323,13 +326,16 @@ I(mmap) {
     maps[k].at = a; maps[k].size = maps[k].left = n;
     RET(a);
 }
+I(mmap) { host_lock(); map(c); host_unlock(); }
 I(munmap) {                                                          /* given back when every page of it has been */
     uint32_t n = (X(1) + 4095) & ~4095u;
+    host_lock();
     for (uint32_t k = 0; k < MAPS; k++) if (maps[k].size && X(0) >= maps[k].at && X(0) - maps[k].at < maps[k].size) {
         maps[k].left = maps[k].left > n ? maps[k].left - n : 0;
         if (!maps[k].left) { guest_unblock(maps[k].at); maps[k].size = 0; }
         break;
     }
+    host_unlock();
     RETI(0);
 }
 uint32_t host_data(const char *name) {

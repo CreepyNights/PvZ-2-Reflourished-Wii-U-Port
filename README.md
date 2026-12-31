@@ -35,7 +35,7 @@ resultado queda también en `a64bench.txt`, en la raíz de la SD.
 - `python3 bench/fuzz.py 100` compara programas aleatorios con bucles y llamadas.
 - `python3 bench/realworld.py` recompila dos librerías reales, zstd y libwebp: comprimen y decodifican
   imágenes con resultados idénticos, byte a byte, a los de PC.
-- `python3 bench/insn.py` compara 1457 formas de instrucción, una a una, con un ARM64 emulado.
+- `python3 bench/insn.py` compara 1462 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
   96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con

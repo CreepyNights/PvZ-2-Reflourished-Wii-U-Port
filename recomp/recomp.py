@@ -525,6 +525,8 @@ class Fn:
         if m == "clrex":
             return "ex_a = 0;"
         if m == "mrs":
+            if i.op_str.endswith("fpcr"):                            # round to nearest; changing it (msr) is not known
+                return self.wr(i, o[0].reg, "0")
             if not i.op_str.endswith("tpidr_el0"):
                 raise Unsupported(f"{m} {i.op_str}")
             return self.wr(i, o[0].reg, "c->tls")
@@ -653,6 +655,8 @@ class Fn:
             return W(f"clz{w}({V(1)} ^ asr{w}({V(1)}, 1)) - 1")
         if m == "clz":
             return W(f"clz{w}({V(1)})")
+        if m == "rev32":
+            return W(f"ror64(rev_64({V(1)}), 32)")
         if m in ("rev", "rev16", "rbit"):
             return W(f"{m}_{w}({V(1)})")
         if m == "extr":

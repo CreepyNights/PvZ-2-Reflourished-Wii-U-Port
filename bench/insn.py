@@ -86,7 +86,7 @@ for f in "sd":
     T.append(f"fcmp {f}1, #0.0; fcsel {f}0, {f}2, {f}3, gt")
 T.extend(["fcvt d0, s1", "fcvt s0, d1", "fcvt s0, d1; fmov x1, d0", "fmov s0, w1; mov x2, v0.d[1]"])
 # loads and stores; x5 points at 128 bytes, x6 is a small index
-T.extend("""adds x1, x1, x2; adcs x3, x3, x4; adc x1, x1, xzr|adcs w1, w2, w3; cset w2, vs|sbcs x1, x2, x3; cset w2, hi|subs w1, w1, w2; sbcs w3, w3, w4; cset w2, lt|ngcs x1, x2; cset w2, mi|fmov v0.d[1], x1|fmov x1, v1.d[1]
+T.extend("""adds x1, x1, x2; adcs x3, x3, x4; adc x1, x1, xzr|adcs w1, w2, w3; cset w2, vs|sbcs x1, x2, x3; cset w2, hi|subs w1, w1, w2; sbcs w3, w3, w4; cset w2, lt|ngcs x1, x2; cset w2, mi|fmov v0.d[1], x1|rev32 x1, x2|mrs x1, fpcr|mov x7, x30; mov x30, v1.d[1]; mov x1, x30; mov x30, x7|mov x7, x29; mov x29, v1.d[1]; mov x1, x29; mov x29, x7|mov x7, x30; mov x30, x1; mov v0.d[1], x30; mov x30, x7|fmov x1, v1.d[1]
 ldr q0, [x5, #16]|str q1, [x5, #32]|ldur q0, [x5, #3]|stur q1, [x5, #7]|ldp q0, q1, [x5, #32]|stp q1, q2, [x5, #16]|ldr q0, [x5], #16; sub x1, x5, x0
 str q1, [x5, #16]!; sub x1, x5, x0|ldr b0, [x5, #5]|ldr h0, [x5, #6]|str b1, [x5, #5]|str h1, [x5, #6]|ldr s0, [x5, #4]|ldr d0, [x5, x6, lsl #3]|ldr q0, [x5, x6, lsl #4]
 ldp d0, d1, [x5], #16; sub x1, x5, x0|stp s1, s2, [x5, #8]|ldnp q0, q1, [x5]|stnp x1, x2, [x5]|ldp s0, s1, [x5, #4]|ldr s0, [x5, w6, uxtw #2]

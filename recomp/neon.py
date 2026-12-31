@@ -81,7 +81,10 @@ class Vec:
 
     def isreg(self, k, first):
         o = self.i.operands[k]
-        return o.type == A.ARM64_OP_REG and self.i.reg_name(o.reg)[0] in first
+        if o.type != A.ARM64_OP_REG:
+            return False
+        name = self.i.reg_name(o.reg)
+        return {"fp": "x29", "lr": "x30"}.get(name, name)[0] in first
 
     def run(self):
         i, o, m = self.i, self.i.operands, self.i.mnemonic

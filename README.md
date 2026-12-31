@@ -41,7 +41,15 @@ MSys2, `pacman -S --needed wiiu-dev ppc-zlib`:
     python recomp/recomp.py translate juego.apk -o out/pvz2
     python recomp/build.py out/pvz2           # out/pvz2/pvz2-reflourished.wuhb
 
-Se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
+El juego no cabe en un `.wuhb` de Aroma (64 MiB de código), así que se instala como título. Hace falta Java y
+la copia de las claves de tu consola que Aroma deja en la SD (no la compartas). Primero una prueba pequeña:
+
+    python recomp/title.py test --otp H:/wiiu/backups/otp.bin
+    python recomp/title.py out/pvz2 --otp H:/wiiu/backups/otp.bin
+
+En Cemu la prueba arranca con sus 90 MiB de código; en una consola aún no se ha probado.
+
+La compilación se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
 resultado contiene código del juego: es para tu consola, no para compartir.
 
 ## Medido

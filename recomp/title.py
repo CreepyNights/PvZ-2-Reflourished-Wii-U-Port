@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes a title for the Wii U's menu from a program too large for Aroma (more than 64 MiB of code).
-NOT TRIED YET, neither packing nor on a console: do not install what it makes.
+Not tried on a console yet: install the trial first.
 
   title.py test     --otp H:/wiiu/backups/otp.bin      a small trial, with nothing of the game
   title.py out/pvz2 --otp H:/wiiu/backups/otp.bin      the game that build.py made

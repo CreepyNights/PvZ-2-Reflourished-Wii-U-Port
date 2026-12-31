@@ -140,7 +140,8 @@ def main():
     os.remove(f"{out}.elf")
     print(f"{out}.wuhb: {os.path.getsize(out + '.wuhb') / 2**20:.0f} MiB; {code / 2**20:.0f} MiB of code; linked in {time.time() - t:.0f} s")
     if code > LIMIT:
-        print("The console will NOT open it like this: Aroma gives a .wuhb 64 MiB for code, and the loader needs some of them.")
+        print("The console will NOT open it like this: Aroma gives a .wuhb 64 MiB for code, and the loader needs some of them.\n"
+              f"Make a title of it instead: title.py {a.folder} --otp <otp.bin of your console>")
 
 
 if __name__ == "__main__":

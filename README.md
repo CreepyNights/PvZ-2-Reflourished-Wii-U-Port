@@ -47,7 +47,7 @@ la copia de las claves de tu consola que Aroma deja en la SD (no la compartas). 
     python recomp/title.py test --otp H:/wiiu/backups/otp.bin
     python recomp/title.py out/pvz2 --otp H:/wiiu/backups/otp.bin
 
-En Cemu la prueba arranca con sus 90 MiB de código; en una consola aún no se ha probado.
+La prueba arranca en una Wii U real con sus 90 MiB de código, y deja 848 MiB de memoria. El juego, aún sin probar.
 
 La compilación se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
 resultado contiene código del juego: es para tu consola, no para compartir.

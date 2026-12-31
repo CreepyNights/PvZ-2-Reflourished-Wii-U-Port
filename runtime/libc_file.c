@@ -341,11 +341,19 @@ I(munmap) {                                                          /* given ba
 uint32_t host_data(const char *name) {
     static uint32_t zone;
     if (!strcmp(name, "__sF")) return std_files();
+    static uint32_t std[3];
+    const char *const names[] = { "stdin", "stdout", "stderr" };
+    for (uint32_t k = 0; k < 3; k++) if (!strcmp(name, names[k])) {
+        if (!std[k] && (std[k] = guest_alloc(16))) stu64(std[k], std_files() + k * FSIZE);
+        return std[k];
+    }
     if (!strcmp(name, "timezone")) return zone ? zone : (zone = guest_alloc(16));
     return 0;
 }
 
 const HostFn host_file[] = {
+    /* the names ending in 64, and stdin, stdout and stderr below, are Linux's; Android's libraries do without */
+    { "fopen64", i_fopen }, { "open64", i_open }, { "mmap64", i_mmap },
     F(fopen), F(fdopen), F(fclose), F(fread), F(fwrite), F(fseek), { "fseeko", i_fseek }, F(ftell), { "ftello", i_ftell }, F(fsetpos), F(fflush),
     F(feof), F(ferror), F(clearerr), F(fileno), F(fgetc), { "getc", i_fgetc }, F(ungetc), F(fputc), F(fputs), F(puts), F(putchar), F(fgets),
     F(setvbuf), F(setbuf), F(fwide), F(printf), F(fprintf), F(vfprintf), F(fscanf), F(perror),

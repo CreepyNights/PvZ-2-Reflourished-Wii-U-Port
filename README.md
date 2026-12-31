@@ -17,7 +17,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
     python -m pip install capstone pyelftools
     python3 recomp/recomp.py apk juego.apk     # analiza tu APK; no lo modifica
     python3 recomp/recomp.py imports juego.apk # lo que el juego pide a Android y aún falta
-    python3 recomp/recomp.py translate juego.apk --member libPVZ2.so -o out/pvz2
+    python3 recomp/recomp.py translate juego.apk -o out/pvz2
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
     make wiiu                                  # build/a64bench.wuhb y a64libc.wuhb (necesita Docker)
 
@@ -34,11 +34,12 @@ las funciones de texto, archivos, fechas, compresión e hilos; su resultado qued
 
 - Los seis kernels dan el mismo resultado que el código nativo en PowerPC big-endian emulado.
 - `python3 bench/fuzz.py 100` compara programas aleatorios con bucles y llamadas.
-- `python3 bench/realworld.py` recompila dos librerías reales, zstd y libwebp: comprimen y decodifican
-  imágenes con resultados idénticos, byte a byte, a los de PC.
+- `python3 bench/realworld.py` recompila librerías reales y compara con las de PC, byte a byte: zstd
+  comprime, libwebp decodifica imágenes, y cinco librerías unidas (FreeType, HarfBuzz, libpng y dos de
+  Brotli) dibujan 584 letras y abren imágenes PNG buenas y dañadas.
 - `python3 bench/libctest.py` ejecuta el mismo programa ARM64 con la libc y los hilos de Linux y con los de
-  `runtime/`: las 903 líneas que escribe son iguales.
-- `python3 bench/insn.py` compara 1462 formas de instrucción, una a una, con un ARM64 emulado.
+  `runtime/`: las 919 líneas que escribe son iguales.
+- `python3 bench/insn.py` compara 1491 formas de instrucción, una a una, con un ARM64 emulado.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
   96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con
@@ -67,11 +68,12 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 1. Enlazar una librería tan grande: los saltos de PowerPC alcanzan 32 MiB.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
-4. Importaciones: están texto, números, fechas, memoria, archivos, zlib e hilos. Faltan `setjmp`, sonido,
+4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos y `setjmp`. Faltan sonido,
    gráficos y JNI. La red y los procesos responden siempre con un error.
 5. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
 6. Audio (OpenSL ES sobre AX), entrada del GamePad, archivos en la SD.
 7. Los hooks del mod sobre el código recompilado.
+8. Excepciones de C++: buscan en la pila del ARM64, que el código traducido no guarda igual. Sin probar.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.

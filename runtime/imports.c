@@ -88,12 +88,20 @@ I(qsort) {
 #define M1(name) I(name) { c->f[0].d = name(c->f[0].d); } I(name##f) { c->f[0].s = name##f(c->f[0].s); }
 #define M2(name) I(name) { c->f[0].d = name(c->f[0].d, c->f[1].d); } I(name##f) { c->f[0].s = name##f(c->f[0].s, c->f[1].s); }
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(exp) M1(log) M1(log10) M1(log2) M1(floor) M1(ceil) M1(sqrt) M1(round)
-M2(pow) M2(fmod) M2(atan2)
+M2(pow) M2(fmod) M2(atan2) M2(hypot)
 I(modf) { double w, r = modf(c->f[0].d, &w); stf64(X(0), w); c->f[0].d = r; }
 I(modff) { float w, r = modff(c->f[0].s, &w); stf32(X(0), w); c->f[0].s = r; }
+I(frexp) { int e; c->f[0].d = frexp(c->f[0].d, &e); stu32(X(0), (uint32_t)e); }
 I(lroundf) { RET((int64_t)llroundf(c->f[0].s)); }
 I(sincosf) { float v = c->f[0].s; stf32(X(0), sinf(v)); stf32(X(1), cosf(v)); }
 
+/* setjmp itself is written into the function that calls it: see setjmp in recomp.py */
+I(longjmp) {
+    uint32_t j = X(0);
+    stu32(j + 32, X(1) ? X(1) : 1);
+    __builtin_longjmp(PTR(void *, j), 1);
+}
+I(setjmp) { (void)c; guest_stop("setjmp through a pointer or a jump"); }
 I(abort) { (void)c; guest_stop("the guest called abort"); }
 I(stack_chk) { (void)c; guest_stop("the guest's stack was overwritten"); }
 I(zero) { RET(0); }
@@ -104,8 +112,10 @@ static const HostFn table[] = {
     { "__memmove_chk", i_memmove }, { "__strlen_chk", i_strlen },
     F(strcat), F(strchr), F(strrchr), F(strstr), F(qsort),
     FF(sin), FF(cos), FF(tan), FF(asin), FF(acos), FF(atan), FF(exp), FF(log), FF(log10), FF(log2), FF(floor), FF(ceil),
-    FF(sqrt), FF(round), FF(pow), FF(fmod), FF(atan2),
+    FF(sqrt), FF(round), FF(pow), FF(fmod), FF(atan2), FF(hypot), F(frexp),
     F(modf), F(modff), F(lroundf), F(sincosf),
+    F(longjmp), { "_longjmp", i_longjmp }, { "siglongjmp", i_longjmp }, { "__longjmp_chk", i_longjmp },
+    F(setjmp), { "_setjmp", i_setjmp }, { "sigsetjmp", i_setjmp }, { "__sigsetjmp", i_setjmp },
     F(abort), { "__stack_chk_fail", i_stack_chk }, { "__cxa_finalize", i_zero }, { "__cxa_atexit", i_zero },
 };
 

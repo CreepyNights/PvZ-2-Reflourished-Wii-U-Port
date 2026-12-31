@@ -27,6 +27,7 @@ I(deflateInit2_) { START started(c, z, deflateInit2(z, (int)X(1), (int)X(2), (in
 RUN(inflate, inflate(z, (int)X(1)))
 RUN(deflate, deflate(z, (int)X(1)))
 RUN(inflateReset, inflateReset(z))
+RUN(inflateReset2, inflateReset2(z, (int)X(1)))
 RUN(deflateReset, deflateReset(z))
 #define END(name) I(name) { z_stream *z = stream(X(0)); if (!z) { RETI(Z_STREAM_ERROR); return; } int r = name(z); free(z); stu64(X(0) + 56, 0); RETI(r); }
 END(inflateEnd) END(deflateEnd)
@@ -36,7 +37,7 @@ I(zlibVersion) { RETP(zlibVersion()); }
 I(gzopen) { char p[768]; RETP(host_path(p, sizeof p, S(0)) ? gzopen(p, S(1)) : 0); }
 I(gzread) { RETI(gzread(P(0), P(1), X(2))); }
 I(gzclose) { RETI(X(0) ? gzclose(P(0)) : Z_STREAM_ERROR); }
-const HostFn host_zlib[] = { F(inflateInit_), F(inflateInit2_), F(deflateInit2_), F(inflate), F(deflate), F(inflateReset), F(deflateReset),
+const HostFn host_zlib[] = { F(inflateInit_), F(inflateInit2_), F(deflateInit2_), F(inflate), F(deflate), F(inflateReset), F(inflateReset2), F(deflateReset),
     F(inflateEnd), F(deflateEnd), F(crc32), F(adler32), F(zlibVersion), F(gzopen), F(gzread), F(gzclose) };
 const unsigned host_zlib_count = sizeof host_zlib / sizeof *host_zlib;
 #endif

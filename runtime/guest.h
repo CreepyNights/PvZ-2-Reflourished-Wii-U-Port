@@ -213,7 +213,11 @@ float g_sqrtf(float v);
 double g_sqrt(double v);
 
 /* runtime/guest.c */
-extern const uint32_t guest_image_bytes, guest_import_count, guest_import_base, guest_init_at, guest_init_count;
+typedef struct { const char *name; uint32_t start, end, init_at, init_count; } GuestLib;
+typedef struct { const char *name; uint32_t va; } GuestData;
+extern const uint32_t guest_image_bytes, guest_import_count, guest_import_base, guest_lib_count, guest_data_count;
+extern const GuestLib guest_libs[];                              /* side by side in the image */
+extern const GuestData guest_exports[];                          /* the variables they export; functions are in guest_fns */
 extern const GuestImport guest_imports[];
 extern const uint32_t guest_reloc_count, guest_fn_count;
 extern const uint8_t guest_image[];
@@ -222,5 +226,6 @@ extern const GuestFn guest_fns[];
 int guest_load(void);                                            /* 0: not enough memory */
 void guest_missing(void (*say)(const char *name));               /* the imports nobody provides */
 uint32_t guest_alloc(uint32_t size);                             /* zeroed, 16-byte aligned */
+uint32_t guest_symbol(const GuestLib *lib, const char *name);      /* its address, or 0; lib NULL: in any */
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args);
 #endif

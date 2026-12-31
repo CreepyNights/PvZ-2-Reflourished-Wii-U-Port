@@ -90,8 +90,8 @@ int guest_load(void) {
         stu64(guest_base + guest_relocs[i].at, absent ? 0 : data ? data + (t - guest_import_base) % 16 : GUEST(t));   /* the guest tests optional ones for NULL */
     }
     stack_top = stack + STACK - 64;
-    for (uint32_t k = 0; k < guest_init_count; k++) {            /* the library's constructors */
-        uint32_t f = ldu32(guest_base + guest_init_at + 8 * k);
+    for (const GuestLib *l = guest_libs; l < guest_libs + guest_lib_count; l++) for (uint32_t k = 0; k < l->init_count; k++) {   /* constructors */
+        uint32_t f = ldu32(guest_base + l->init_at + 8 * k);
         Ctx c;
         memset(&c, 0, sizeof c);
         c.x[31] = stack_top;
@@ -101,17 +101,21 @@ int guest_load(void) {
     return 1;
 }
 
+uint32_t guest_symbol(const GuestLib *l, const char *name) {
+#define IN_LIB(at) (!l || ((at) >= l->start && (at) < l->end))
+    for (uint32_t i = 0; i < guest_fn_count; i++) if (guest_fns[i].name && IN_LIB(guest_fns[i].va) && !strcmp(guest_fns[i].name, name)) return guest_base + guest_fns[i].va;
+    for (uint32_t i = 0; i < guest_data_count; i++) if (IN_LIB(guest_exports[i].va) && !strcmp(guest_exports[i].name, name)) return guest_base + guest_exports[i].va;
+    return 0;
+}
+
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args) {
-    for (uint32_t i = 0; i < guest_fn_count; i++) {
-        if (!guest_fns[i].name || strcmp(guest_fns[i].name, name)) continue;
-        Ctx c;
-        memset(&c, 0, sizeof c);
-        for (int k = 0; k < nargs; k++) c.x[k] = args[k];
-        c.x[31] = stack_top;
-        c.tls = tls;
-        guest_fns[i].fn(&c);
-        return c.x[0];
-    }
-    fprintf(stderr, "no guest function %s\n", name);
-    abort();
+    uint32_t f = guest_symbol(0, name);
+    Ctx c;
+    if (!f) { fprintf(stderr, "no guest function %s\n", name); abort(); }
+    memset(&c, 0, sizeof c);
+    for (int k = 0; k < nargs; k++) c.x[k] = args[k];
+    c.x[31] = stack_top;
+    c.tls = tls;
+    guest_call(&c, f);
+    return c.x[0];
 }

@@ -121,9 +121,19 @@ static void zipping(void) {
         if (k == 2) { FILE *f = fopen(at("/z.gz"), "wb"); fwrite(z, 1, len, f); fclose(f); void *g = gzopen(at("/z.gz"), "rb"); memset(b, 0, n); fmt("%d %d %d", gzread(g, b, n), memcmp(a, b, n), gzclose(g)); unlink(at("/z.gz")); } }
     Z q; memset(&q, 0, sizeof q); inflateInit_(&q, "1.2.11", 112); q.in = a; q.nin = 100; q.out = b; q.nout = 100; int r = inflate(&q, 0); fmt("%d %s", r, q.msg); fmt("%d %d", inflateReset(&q), inflateEnd(&q)); free(a); free(z); free(b);
 }
+E int _setjmp(long *) __attribute__((returns_twice)); E void longjmp(long *, int) __attribute__((noreturn));
+static long jumps[3][40]; static volatile int hops;
+static __attribute__((noinline)) double fall(int n, long *to, double x) { double y = x * 1.5 + n; if (!n) longjmp(to, hops); y += fall(n - 1, to, y); return y * x; }
+static __attribute__((noinline)) void leap(int seed) {               /* locals that live in saved registers, whole and floating */
+    long a = seed * 3l, b = a ^ 0x123456789al, c = a + b, d = b * 7, e = c - d, g = e ^ a, h = g + 11; double p = seed * .5, q = p + 1.25, r = q * p, s = r - q; float t = (float)s * 3, u = t + 1; volatile int round = 0; char room[40]; snprintf(room, 40, "room %d", seed);
+    int k = _setjmp(jumps[0]); round = round + 1; fmt("%d %d %lx %lx %lx %lx %lx %lx %lx %g %g %g %g %g %g %s", k, round, a, b, c, d, e, g, h, p, q, r, s, t, u, room);
+    if (round < 4) { hops = round - 1; fall(round * 9, jumps[0], p); }
+    for (int i = 0; i < 3; i++) { int m = _setjmp(jumps[1 + i % 2]); if (!m) { hops = i + 5; fall(i, jumps[1 + i % 2], q); } else fmt("%d %d %lx %g", i, m, a + e, r + u); }
+}
+static void jumping(void) { leap(5); leap(-77); for (int i = 0; i < 2000; i++) if (!_setjmp(jumps[2])) { hops = 1; fall(3, jumps[2], 1); } put("jumped|\n"); }
 __attribute__((visibility("default"))) const char *libc_test(const char *where) {
     char *all = o = malloc(4 << 20); root = where; setlocale(6, "C.UTF-8");
-    put("== printf\n"); printing(); put("== scanf\n"); scanning(); put("== strings\n"); strings(); put("== files\n"); filing(); put("== time\n"); timing(); put("== zlib\n"); zipping(); return all;
+    put("== printf\n"); printing(); put("== scanf\n"); scanning(); put("== strings\n"); strings(); put("== files\n"); filing(); put("== time\n"); timing(); put("== zlib\n"); zipping(); put("== setjmp\n"); jumping(); return all;
 }
 /* ---- threads: every answer is the same however the threads are interleaved */
 typedef unsigned long T; typedef struct { long v[10]; } O;           /* room for any of the library's objects */

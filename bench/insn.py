@@ -95,7 +95,7 @@ ld2 {v0.4s, v1.4s}, [x5]|ld2 {v0.8b, v1.8b}, [x5]|st2 {v1.8h, v2.8h}, [x5]|ld3 {
 ld1 {v0.s}[2], [x5]|ld1 {v0.b}[13], [x5]|ld1 {v0.d}[1], [x5], #8; sub x1, x5, x0|st1 {v1.s}[3], [x5]|st1 {v1.h}[5], [x5]|ld1r {v0.4s}, [x5]|ld1r {v0.8b}, [x5]|ld1r {v0.2d}, [x5]|ld2 {v0.s, v1.s}[1], [x5]|ld1 {v0.4s}, [x5], x6; sub x1, x5, x0
 ldxr w1, [x5]; add w3, w1, #1; stxr w2, w3, [x5]|ldaxr x1, [x5]; add x3, x1, #1; stlxr w2, x3, [x5]|ldaxrb w1, [x5]; add w3, w1, #1; stlxrb w2, w3, [x5]|ldxrh w1, [x5]; mvn w3, w1; stxrh w2, w3, [x5]
 add x5, x5, #3; ldaxrb w1, [x5]; mvn w3, w1; stlxrb w2, w3, [x5]|add x5, x5, #6; ldaxrh w1, [x5]; mvn w3, w1; stlxrh w2, w3, [x5]|ldxr w1, [x5]; clrex; stxr w2, w3, [x5]
-ldar w1, [x5]|ldar x1, [x5]|ldarb w1, [x5]|ldarh w1, [x5]|stlr w1, [x5]|stlr x1, [x5]|stlrb w1, [x5]|stlrh w1, [x5]|dmb ish
+ldar w1, [x5]|ldar x1, [x5]|ldarb w1, [x5]|ldarh w1, [x5]|stlr w1, [x5]|stlr x1, [x5]|stlrb w1, [x5]|stlrh w1, [x5]|dmb ish|ldaddal w2, w1, [x5]|ldadd x2, x1, [x5]|ldaddlb w2, w1, [x5]|ldaddah w2, w1, [x5]|ldclral w2, w1, [x5]|ldclr x2, x1, [x5]|ldclrlb w2, w1, [x5]|ldclrah w2, w1, [x5]|ldeoral w2, w1, [x5]|ldeor x2, x1, [x5]|ldeorlb w2, w1, [x5]|ldeorah w2, w1, [x5]|ldsetal w2, w1, [x5]|ldset x2, x1, [x5]|ldsetlb w2, w1, [x5]|ldsetah w2, w1, [x5]|swpal w2, w1, [x5]|swp x2, x1, [x5]|swplb w2, w1, [x5]|swpah w2, w1, [x5]|ldaddal w1, w1, [x5]|stadd w2, [x5]|stclr x2, [x5]|casal w1, w2, [x5]|cas x1, x2, [x5]|ldr w1, [x5]; casal w1, w2, [x5]|ldr x1, [x5]; casa x1, x2, [x5]|ldrb w1, [x5]; casalb w1, w2, [x5]|ldrh w1, [x5]; caslh w1, w2, [x5]
 adds x1, x1, x2; adc x3, x3, x4|subs x1, x1, x2; sbc x3, x3, x4|cmp w1, w2; adc w3, w3, w4|cmp x1, x2; ngc x3, x4
 umnegl x1, w1, w2|smnegl x1, w1, w2|extr x1, x2, x3, #17|ror w1, w2, #5|rbit x1, x2|rev16 w1, w2|bfi x1, x2, #7, #13|bfxil w1, w2, #7, #13|sbfiz x1, x2, #7, #13|ubfx w1, w2, #7, #13|ccmn w1, #3, #9, ge
 smulh x1, x2, x3|umulh x1, x2, x3|sdiv w1, w2, w3|udiv x1, x2, x3|msub x1, x2, x3, x4|add x1, x2, w3, sxtb #2|sub x1, x2, x3, lsr #9|csneg x1, x2, x3, lt|cls w1, w2""".replace("\n", "|").split("|"))
@@ -108,7 +108,7 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         p = lambda n: os.path.join(d, n)
         sh = lambda *c, **k: subprocess.run(c, capture_output=True, timeout=100, **k)
-        asm = [".arch armv8-a", ".text"]
+        asm = [".arch armv8.1-a", ".text"]
         for k, t in enumerate(pick):
             asm += [f".globl t{k}", f".type t{k},%function", f"t{k}:", "ldp q0, q1, [x0]", "ldp q2, q3, [x0, #32]", "ldp x1, x2, [x0, #64]",
                     "ldp x3, x4, [x0, #80]", "add x5, x0, #96", "mov x6, #2", "cmp x1, x3", *t.split("; "),

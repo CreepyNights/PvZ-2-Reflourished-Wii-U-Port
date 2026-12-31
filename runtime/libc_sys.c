@@ -175,6 +175,33 @@ I(select) {                                                          /* there is
 I(poll) { if ((int32_t)X(2) > 0) nap(X(2) / 1000, X(2) % 1000 * 1000000); RETI(0); }
 I(__FD_SET_chk) { PTR(uint8_t, X(1))[X(0) / 8] |= (uint8_t)(1 << X(0) % 8); }
 I(__FD_ISSET_chk) { RETI(PTR(uint8_t, X(1))[X(0) / 8] >> X(0) % 8 & 1); }
+/* The game's own libraries are the only ones. A handle is a pointer to their entry; 0 looks in all. */
+I(dlopen) {
+    const char *n = X(0) ? S(0) : 0, *b = n ? strrchr(n, '/') : 0;
+    if (!n) { RET(1); return; }
+    for (uint32_t k = 0; k < guest_lib_count; k++) if (!strcmp(guest_libs[k].name, b ? b + 1 : n)) { RETP(&guest_libs[k]); return; }
+    fprintf(stderr, "dlopen %s: not here\n", n);
+    RET(0);
+}
+I(dlsym) {
+    uint32_t h = X(0), a = guest_symbol(h >= ADDR(guest_libs) && h < ADDR(guest_libs + guest_lib_count) ? PTR(const GuestLib, h) : 0, S(1));
+    if (!a) fprintf(stderr, "dlsym %s: not here\n", S(1));
+    RET(a);
+}
+I(dl_iterate_phdr) {                                             /* struct: address 0, name 8, program headers 16, how many 24 */
+    uint32_t f = X(0), sp = X(31), info = guest_block(64, 16);
+    uint64_t arg = c->x[1];
+    c->x[0] = 0;
+    for (uint32_t k = 0; k < guest_lib_count && !X(0); k++) {
+        uint32_t at = guest_base + guest_libs[k].start;
+        memset(PTR(void, info), 0, 64);
+        stu64(info, at); stu64(info + 8, ADDR(guest_libs[k].name));
+        stu64(info + 16, at + ldu32(at + 32)); stu16(info + 24, ldu16(at + 56));
+        c->x[0] = info; c->x[1] = 64; c->x[2] = arg; c->x[31] = sp;
+        guest_call(c, f);
+    }
+    guest_unblock(info);
+}
 I(dlerror) { RETP("not available"); }
 I(gai_strerror) { RETP("no network"); }
 I(getaddrinfo) { RETI(4); }
@@ -196,9 +223,9 @@ const HostFn host_sys[] = {
     F(gmtime_r), F(gmtime), { "localtime_r", i_gmtime_r }, { "localtime", i_gmtime }, F(timegm), { "mktime", i_timegm }, F(strftime), { "strftime_l", i_strftime }, F(ctime),
     F(getenv), F(setenv), F(unsetenv), F(setlocale), F(newlocale), { "uselocale", i_newlocale }, { "freelocale", i_nothing }, F(localeconv),
     F(__android_log_print), F(__android_log_write), F(syslog), { "openlog", i_nothing }, { "closelog", i_nothing }, F(android_set_abort_message),
-    F(raise), F(exit), F(_exit), F(getpid), F(getppid), F(sysconf), F(getauxval), F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
+    F(raise), F(exit), F(_exit), F(getpid), F(getppid), F(sysconf), F(getauxval), { "__getauxval", i_getauxval }, { "__errno_location", i___errno }, F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
     F(select), F(poll), F(__FD_SET_chk), F(__FD_ISSET_chk), F(dlerror), F(gai_strerror), F(getaddrinfo), { "getnameinfo", i_getaddrinfo }, { "freeaddrinfo", i_nothing },
     ZERO(geteuid), ZERO(getpwnam), ZERO(getpwuid), ZERO(getpwuid_r), ZERO(getgrgid), ZERO(getgrnam), ZERO(gethostbyname), ZERO(if_nametoindex),
-    ZERO(inet_pton), ZERO(inet_ntop), ZERO(dlopen), ZERO(dlsym), ZERO(dlclose), ZERO(dl_iterate_phdr), ZERO(signal), ZERO(sigaction), ZERO(sigprocmask), ZERO(sigfillset), ZERO(sigdelset),
+    ZERO(inet_pton), ZERO(inet_ntop), F(dlopen), F(dlsym), ZERO(dlclose), F(dl_iterate_phdr), ZERO(signal), ZERO(sigaction), ZERO(sigprocmask), ZERO(sigfillset), ZERO(sigdelset),
 };
 const unsigned host_sys_count = sizeof host_sys / sizeof *host_sys;

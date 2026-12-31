@@ -61,14 +61,12 @@ static void run(const char *sd) {
     if (mkdir(guest_root, 0777)) { say("cannot make a folder on the SD card"); return; }
     if (!guest_load()) { say("not enough memory"); return; }
     guest_missing(missing);
-#ifndef THREADS_ONLY                                             /* Cemu stops at the first ftruncate */
     say("running...");
     t = OSGetTime();
     const char *text = PTR(char, guest_run("libc_test", 1, (uint64_t[]){ guest_alloc(1) }));
     say("ran in %d ms", (int)OSTicksToMilliseconds(OSGetTime() - t));
     compare(text, want_text, strstr(want_text, "== threads"));
     if (rmdir(guest_root)) say("the folder %s was not left empty", guest_root);
-#endif
     say("running threads...");
     t = OSGetTime();
     static OSThread th;

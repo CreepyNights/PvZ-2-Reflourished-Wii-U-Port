@@ -51,7 +51,7 @@ class Unsupported(Exception):
 
 
 class Lib:
-    def __init__(self, f, path=None):
+    def __init__(self, f, path=None, at=0, link=None):
         path = path or f
         if isinstance(f, str):
             with open(f, "rb") as h:
@@ -59,30 +59,40 @@ class Lib:
         self.elf = ELFFile(f)
         if self.elf["e_machine"] != "EM_AARCH64" or not self.elf.little_endian:
             sys.exit(f"{path}: not a little-endian AArch64 library ({self.elf['e_machine']})")
-        self.segs = [(s["p_vaddr"], s["p_filesz"], s["p_memsz"], s["p_flags"], s.data())
+        self.at, self.soname = at, os.path.basename(str(path))
+        self.segs = [(at + s["p_vaddr"], s["p_filesz"], s["p_memsz"], s["p_flags"], s.data())
                      for s in self.elf.iter_segments() if s["p_type"] == "PT_LOAD"]
-        self.code = [s for s in self.elf.iter_sections() if s["sh_flags"] & 4 and s["sh_type"] == "SHT_PROGBITS"]
+        self.code = [Code(at + s["sh_addr"], s["sh_size"], s.data()) for s in self.elf.iter_sections()
+                     if s["sh_flags"] & 4 and s["sh_type"] == "SHT_PROGBITS"]
         self.funcs, self.names = {}, {}
         for name in (".symtab", ".dynsym"):
             sec = self.elf.get_section_by_name(name)
             for s in sec.iter_symbols() if sec else ():
                 if s["st_info"]["type"] == "STT_FUNC" and s["st_shndx"] != "SHN_UNDEF" and s["st_size"]:
-                    self.funcs.setdefault(s["st_value"], s["st_size"])
-                    self.names.setdefault(s["st_value"], s.name)
+                    self.funcs.setdefault(at + s["st_value"], s["st_size"])
+                    self.names.setdefault(at + s["st_value"], s.name)
 
         self.named = len(self.funcs)
         self.eh_functions()
         self.image_end = (max(v + m for v, _, m, _, _ in self.segs) + 4095) & ~4095
-        self.imports, self.odd_relocs = [], collections.Counter()
-        self.relocs = self.read_relocs()
-        self.plt = self.read_plt()
+        self.odd_relocs = collections.Counter()
+        dyn, sec = self.elf.get_section_by_name(".dynamic"), self.elf.get_section_by_name(".dynsym")
+        self.needed = [t.needed for t in dyn.iter_tags() if t.entry.d_tag == "DT_NEEDED"] if dyn else []
+        self.exports = {}                                            # name -> (address, is it a function)
+        for s in sec.iter_symbols() if sec else ():
+            if s["st_shndx"] not in ("SHN_UNDEF", "SHN_ABS") and s["st_info"]["bind"] != "STB_LOCAL" and s["st_info"]["type"] != "STT_TLS" and s.name:
+                self.exports.setdefault(s.name, (at + s["st_value"], s["st_info"]["type"] == "STT_FUNC"))
+        init = self.elf.get_section_by_name(".init_array")
+        self.init = (at + init["sh_addr"], init["sh_size"] // 8) if init else (0, 0)
+        if link is None:                                             # on its own; in a Program, once all are placed
+            Program([self])
 
     def eh_functions(self):
         """Exception tables list every C++ function's start and size, named or not."""
         sec = self.elf.get_section_by_name(".eh_frame")
         if not sec:
             return
-        d, base, p, enc = sec.data(), sec["sh_addr"], 0, {}
+        d, base, p, enc = sec.data(), self.at + sec["sh_addr"], 0, {}
         u32 = lambda at: int.from_bytes(d[at:at + 4], "little")
         size = {0: 8, 2: 2, 3: 4, 4: 8, 10: 2, 11: 4, 12: 8}
         while p + 8 <= len(d) and u32(p):
@@ -133,29 +143,26 @@ class Lib:
     def in_code(self, va):
         return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
 
-    def import_at(self, name, kind):
-        """Imports get addresses after the image, 16 bytes each: callable, and zero when read."""
-        if (name, kind) not in self.imports_index:
-            self.imports_index[name, kind] = len(self.imports)
-            self.imports.append((name, kind))
-        return self.image_end + 16 * self.imports_index[name, kind]
+    def link(self, find):
+        self.relocs = self.read_relocs(find)
+        self.plt = self.read_plt()
 
-    def read_relocs(self):
-        """[(address, value)]"""
-        out, self.imports_index, self.got = [], {}, {}
+    def read_relocs(self, find):
+        """[(address, value)]; find(name, kind) gives the address of what this library does not define"""
+        out, base = [], self.at
 
         def one(off, info, addend, syms):
             t = info & 0xffffffff
             if t == 1027:                                            # RELATIVE
-                return out.append((off, addend))
+                return out.append((base + off, base + addend))
             if t not in (257, 1025, 1026):                           # not ABS64, GLOB_DAT, JUMP_SLOT
                 self.odd_relocs[t] += 1
                 return
             s = syms.get_symbol(info >> 32)
             if s["st_shndx"] != "SHN_UNDEF":
-                return out.append((off, s["st_value"] + addend))
+                return out.append((base + off, base + s["st_value"] + addend))
             kind = 2 if s["st_info"]["bind"] == "STB_WEAK" else 1 if s["st_info"]["type"] == "STT_OBJECT" else 0
-            out.append((off, self.import_at(s.name, kind) + addend))
+            out.append((base + off, find(s.name, kind) + addend))
 
         for sec in self.elf.iter_sections():
             kind, d = sec["sh_type"], None
@@ -170,7 +177,7 @@ class Lib:
                     v = u64(p)
                     places = [v] if not v & 1 else [at + 8 * n for n in range(63) if v >> (n + 1) & 1]
                     at = v + 8 if not v & 1 else at + 63 * 8
-                    out += [(x, int.from_bytes(self.read(x, 8), "little")) for x in places]
+                    out += [(base + x, base + int.from_bytes(self.read(base + x, 8), "little")) for x in places]
                 continue
             syms = self.elf.get_section(sec["sh_link"]) if sec["sh_link"] else self.elf.get_section_by_name(".dynsym")
             if kind == "SHT_RELA":
@@ -220,7 +227,7 @@ class Lib:
             if not sec.name.startswith((".plt", ".iplt")):
                 continue
             run, page, slot = [], 0, None
-            for i in md.disasm(sec.data(), sec["sh_addr"]):
+            for i in md.disasm(sec.data(), self.at + sec["sh_addr"]):
                 run.append(i.address)
                 if i.mnemonic == "adrp":
                     page, slot = i.operands[1].imm, None
@@ -234,12 +241,72 @@ class Lib:
                     run = []
         return out
 
+
+class Program:
+    """Libraries side by side in one address space, linked to each other as Android would: what one needs
+    is looked for in the libraries it depends on, nearest first, and otherwise it is an import."""
+    def __init__(self, libs):
+        self.libs, self.imports, index = libs, [], {}
+        self.image_end = max(l.image_end for l in libs)              # imports get addresses after the image, 16 bytes each
+        by_name = {l.soname: l for l in libs}
+        self.order, seen = [], set()
+
+        def visit(l):                                                # constructors: a library's needs come first
+            if l.soname not in seen:
+                seen.add(l.soname)
+                for n in l.needed:
+                    if n in by_name:
+                        visit(by_name[n])
+                self.order.append(l)
+        for l in libs:
+            visit(l)
+        for l in libs:
+            near = [l]
+            for x in near:
+                near += [by_name[n] for n in x.needed if n in by_name and by_name[n] not in near]
+
+            def find(name, kind, near=near[1:]):
+                for x in near:
+                    if name in x.exports:
+                        return x.exports[name][0]
+                if (name, kind) not in index:
+                    index[name, kind] = len(self.imports)
+                    self.imports.append((name, kind))
+                return self.image_end + 16 * index[name, kind]
+            l.link(find)
+        merge = lambda k: {x: y for l in libs for x, y in getattr(l, k).items()}
+        self.funcs, self.names, self.plt = merge("funcs"), merge("names"), merge("plt")
+        self.segs, self.code, self.relocs = ([x for l in libs for x in getattr(l, k)] for k in ("segs", "code", "relocs"))
+        self.odd_relocs = sum((l.odd_relocs for l in libs), collections.Counter())
+        for l in libs:
+            l.imports, l.callee, l.import_name = self.imports, self.callee, self.import_name
+
+    def read(self, va, n):
+        for l in self.libs:
+            if l.at <= va < l.image_end:
+                return l.read(va, n)
+        raise ValueError(hex(va))
+
+    def in_code(self, va):
+        return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
+
     def callee(self, t):
         """(C function, address still to be translated or None) for a direct call to t"""
         t = self.plt.get(t, t)
         if t >= self.image_end:
             return f"imp_{(t - self.image_end) // 16}", None
         return f"fn_{t:x}", t
+
+    def import_name(self, t):
+        t = self.plt.get(t, t)
+        return self.imports[(t - self.image_end) // 16][0] if t >= self.image_end else None
+
+
+class Code(dict):
+    """A stretch of code: where it ends up, and its bytes"""
+    def __init__(self, at, size, data):
+        super().__init__(sh_addr=at, sh_size=size)
+        self.data = lambda: data
 
 
 class Fn:
@@ -302,15 +369,17 @@ class Fn:
             table = self.constant(e, self.num(ld, ld.operands[-1].mem.base))
             if not size or table is None:
                 continue
-            signed, shift = ld.mnemonic.startswith("ldrs") or size == 4, a.operands[y].shift.value
-            idx, limit = self.num(ld, ld.operands[-1].mem.index), 4096
+            # the sign may come from the load or, in GCC's code, from the addition
+            signed = ld.mnemonic.startswith("ldrs") or size == 4 or a.operands[y].ext in (A.ARM64_EXT_SXTB, A.ARM64_EXT_SXTH, A.ARM64_EXT_SXTW)
+            shift = a.operands[y].shift.value
+            idx, limit = self.num(ld, ld.operands[-1].mem.index), None
             for b in range(e - 1, max(e - 40, -1), -1):
                 c = self.ins[b]
                 if c.mnemonic == "cmp" and c.operands[1].type == OP_IMM and self.num(c, c.operands[0].reg) == idx:
                     limit = c.operands[1].imm + 1
                     break
             out = []
-            for n in range(limit):
+            for n in range(limit or 0):
                 try:
                     t = base + (int.from_bytes(self.lib.read(table + n * size, size), "little", signed=signed) << shift)
                 except ValueError:
@@ -318,7 +387,7 @@ class Fn:
                 if not self.va <= t < self.end or t & 3:
                     break
                 out.append(t)
-            if out:
+            if limit and len(out) == limit:                          # else not the table it seemed: stay safe
                 return sorted(set(out))
         return "?"
 
@@ -505,6 +574,8 @@ class Fn:
             v = self.rd(i, o[0].reg)
             t = f"((uint{w}_t){v} >> {bit}) & 1"
             return f"if ({'!' if m == 'tbz' else ''}({t})) {self.goto(o[2].imm)}"
+        if m == "bl" and self.sets_jump(i):
+            return self.setjmp(i)
         if m == "bl":
             return f"@CALL@ {self.direct(o[0].imm)}(c); @GET@"
         if m == "blr":
@@ -539,6 +610,18 @@ class Fn:
                 return f"ex_a = {a}; ex_v = ldx{sz}(ex_a); {self.wr(i, o[0].reg, 'ex_v')}" + (" ACQUIRE;" if x[2] else "")
             rel = "RELEASE; " if x[2] else ""
             return f"{rel}{{ int ok_ = ex_a == {a} && stx{sz}(ex_a, ex_v, {self.rd(i, o[1].reg)}); ex_a = 0; {self.wr(i, o[0].reg, '!ok_')} }}"
+        x = re.fullmatch(r"(ldadd|ldclr|ldeor|ldset|swp|cas|stadd|stclr|steor|stset)(a|l|al)?(b|h)?", m)
+        if x:                                                        # one-instruction atomics
+            sz = {"b": 8, "h": 16, None: self.width(i, 0)}[x[3]]
+            v = f"(uint{sz}_t){self.rd(i, o[0].reg)}"
+            head = f"uint32_t a_ = (uint32_t){self.rd(i, o[-1].mem.base)}; uint64_t v_ = {v}, o_; __atomic_thread_fence(__ATOMIC_SEQ_CST); "
+            tail = " __atomic_thread_fence(__ATOMIC_SEQ_CST); "
+            if x[1] == "cas":                                        # expected and result, new value
+                new = f"(uint{sz}_t){self.rd(i, o[1].reg)}"
+                return f"{{ {head}uint64_t n_ = {new}; do o_ = ldx{sz}(a_); while (o_ == v_ && !stx{sz}(a_, o_, n_));{tail}{self.wr(i, o[0].reg, 'o_')} }}"
+            e = {"add": "o_ + v_", "clr": "o_ & ~v_", "eor": "o_ ^ v_", "set": "o_ | v_", "swp": "v_"}[x[1][-3:]]
+            back = "" if x[1][:2] == "st" else self.wr(i, o[1].reg, "o_")
+            return f"{{ {head}do o_ = ldx{sz}(a_); while (!stx{sz}(a_, o_, {e}));{tail}{back} }}"
         if m in LOADS and m[2:4] in ("ar", "ap"):
             if not LOADS[m] and self.width(i, 0) == 64:
                 return self.wr(i, o[0].reg, f"ldx64({self.mem(i, 1)[0]})") + " ACQUIRE;"
@@ -740,6 +823,34 @@ class Fn:
     # convention passes: arguments, results and sp. x19-x28 and d8-d15 belong to whoever set them, so
     # they never travel, and the rest is dead at a call. Code that breaks the convention (hand-written
     # assembly, compiler-outlined fragments) needs its own handling.
+    def sets_jump(self, i):
+        return i.mnemonic == "bl" and self.lib.import_name(i.operands[0].imm) in SETJMP
+
+    def setjmp(self, i):
+        """Must happen in this very C function. What the guest expects to find again, x19 to x29, sp and
+        d8 to d15, goes into its jmp_buf (256 bytes, enough), after what GCC needs for its own jump."""
+        self.kept = True
+        self.used.update({0, 31})
+        self.written.add(("x", 0))
+        return ("{ volatile uint32_t jb_ = (uint32_t)x0; uint32_t j_ = jb_; @KEEP@ "
+                "if (__builtin_setjmp(PTR(void *, j_))) { j_ = jb_; x0 = ldu32(j_ + 32); } else x0 = 0; "
+                "j_ = jb_; @BACK@ c->x[0] = x0; }")
+
+    def keep(self, used, back):
+        out = []
+        for k, n in sorted(used):
+            if k == "x" and (19 <= n <= 29 or n == 31):
+                a = f"j_ + {40 + 8 * (n - 19 if n < 31 else 11)}"
+                out.append(f"x{n} = ldu64({a});" if back else f"stu64({a}, x{n});")
+            if k == "f" and 8 <= n <= 15:
+                a, ty = f"j_ + {136 + 8 * (n - 8)}", self.fview(n)[0]
+                if ty == "freg":
+                    out.append(f"f{n}.raw = ldu64({a}); f{n}.q[1] = 0;" if back else f"stu64({a}, f{n}.raw);")
+                else:
+                    z = 32 if ty == "float" else 64
+                    out.append(f"f{n} = ldf{z}({a});" if back else f"stf{z}({a}, f{n});")
+        return " ".join(out)
+
     def dirty_sets(self, writes, has_br):
         """(per instruction, per loop header): ARGS written since entry or the last call, so not in the
         Ctx yet; and those to store on the way into a loop. When every way back to a loop's header has
@@ -828,6 +939,9 @@ class Fn:
             if i.address in starts or has_br:
                 body.append(f"L{i.address:x}:")
             t = t.replace("@CALL@", self.put(d | sp)).replace("@RET@", self.put(d & RESULTS))
+            if "@KEEP@" in t:
+                body.append("  " + t.replace("@KEEP@", self.keep(used, False)).replace("@BACK@", self.keep(used, True)))
+                continue
             body.append("  " + t.replace("@GET@", self.get(used & RESULTS)))
         dec = ["uint32_t nzcv = 0, ga32 = 0, gb32 = 0; uint64_t ga64 = 0, gb64 = 0;",
                "float fa32 = 0, fb32 = 0; double fa64 = 0, fb64 = 0;",
@@ -869,6 +983,7 @@ class Fn:
 
 
 ENDS = ("b", "br", "ret", "udf", "brk")
+SETJMP = {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"}
 
 
 def is_branch(i):
@@ -879,14 +994,23 @@ def i_cond(i):
     return i.op_str.rsplit(",", 1)[1].strip()
 
 
-def open_lib(path, member):
-    if not zipfile.is_zipfile(path):
-        return Lib(path)
-    with zipfile.ZipFile(path) as z:
-        name = f"lib/arm64-v8a/{member}"
-        if name not in z.namelist():
-            sys.exit(f"{path}: no {name}")
-        return Lib(io.BytesIO(z.read(name)), name)
+def open_lib(paths, members):
+    """The libraries at these paths or, from an APK, these members, one after another in memory"""
+    files, libs, at = [], [], 0
+    for path in paths.split(","):
+        if not zipfile.is_zipfile(path):
+            files.append((path, path))
+            continue
+        with zipfile.ZipFile(path) as z:
+            for member in members.split(","):
+                name = f"lib/arm64-v8a/{member}"
+                if name not in z.namelist():
+                    sys.exit(f"{path}: no {name}")
+                files.append((io.BytesIO(z.read(name)), name))
+    for f, name in files:
+        libs.append(Lib(f, name, at, link=False))
+        at = (libs[-1].image_end + 0xffff) & ~0xffff
+    return Program(libs)
 
 
 def worker_start(path, member):
@@ -982,8 +1106,11 @@ def translate(a):
     tab.append(f"}};\nconst uint32_t guest_import_count = {len(lib.imports)}, guest_import_base = {lib.image_end:#x}u;\n")
     tab += [f"void imp_{k}(Ctx *c) {{ guest_import(c, {k}); }}\n" for k in range(len(lib.imports))]
     tab.append("const GuestImport guest_imports[] = {\n" + "".join(f"  {{{q(n)}, imp_{k}, {kind}}},\n" for k, (n, kind) in enumerate(lib.imports)) + "  {0, 0, 0}};\n")
-    init = lib.elf.get_section_by_name(".init_array")
-    tab.append(f"const uint32_t guest_init_at = {init['sh_addr'] if init else 0:#x}u, guest_init_count = {init['sh_size'] // 8 if init else 0};\n")
+    tab.append(f"const uint32_t guest_lib_count = {len(lib.libs)};\nconst GuestLib guest_libs[] = {{     /* in the order their constructors run */\n")
+    tab += [f"  {{{q(l.soname)}, {l.at:#x}u, {l.image_end:#x}u, {l.init[0]:#x}u, {l.init[1]}}},\n" for l in lib.order]
+    data = [(n, v) for l in lib.libs for n, (v, code) in l.exports.items() if not code]
+    tab.append(f"}};\nconst uint32_t guest_data_count = {len(data)};\nconst GuestData guest_exports[] = {{\n")
+    tab += [f"  {{{q(n)}, {v:#x}u}},\n" for n, v in data] + ["  {0, 0}};\n"]
     if whole:
         os.makedirs(a.o, exist_ok=True)
         put = lambda name, data: open(os.path.join(a.o, name), "wb").write(data if isinstance(data, bytes) else data.encode())
@@ -1101,8 +1228,8 @@ def imports(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(required=True)
-    q = sp.add_parser("translate"); q.add_argument("lib"); q.add_argument("-o", required=True)
-    q.add_argument("--member", default="libPVZ2.so", help="which library of an APK")
+    q = sp.add_parser("translate"); q.add_argument("lib", help="an APK or a library; several, separated by commas, are linked together"); q.add_argument("-o", required=True)
+    q.add_argument("--member", default="libc++_shared.so,libPVZ2.so,libRFLib.so,libNimble.so", help="which libraries of an APK")
     q.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1)); q.add_argument("--part", type=int, default=2, help="MiB of C per file")
     q.add_argument("--top", type=int, default=40); q.add_argument("--strict", action="store_true", help="fail if anything is left as a stub"); q.set_defaults(f=translate)
     q = sp.add_parser("coverage"); q.add_argument("lib"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=coverage)

@@ -111,7 +111,7 @@ def main():
 
     ex = cf.ThreadPoolExecutor(jobs)
     try:
-        for f in cf.as_completed([ex.submit(compile, x) for x in sorted(todo, key=lambda x: -x[3])]):
+        for f in cf.as_completed([ex.submit(compile, x) for x in sorted(todo, key=lambda x: (not os.path.basename(x[2]).startswith("own_"), -x[3]))]):
             f.result()
     except (RuntimeError, KeyboardInterrupt) as e:
         stop.set()

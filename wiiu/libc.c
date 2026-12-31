@@ -73,7 +73,7 @@ static void run(const char *sd) {
     t = OSGetTime();
     static OSThread th;
     void *stack = memalign(16, 1 << 20);
-    if (!stack || !OSCreateThread(&th, threads, 0, NULL, (uint8_t *)stack + (1 << 20), 1 << 20, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1)) { say("no thread for the test"); return; }
+    if (!stack || !OSCreateThread(&th, (OSThreadEntryPointFn)threads, 0, NULL, (uint8_t *)stack + (1 << 20), 1 << 20, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1)) { say("no thread for the test"); return; }
     done = 0;
     OSResumeThread(&th);
     int seen = 0, still = 0;

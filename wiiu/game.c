@@ -93,7 +93,7 @@ int main(void) {
     static OSThread th;
     uint32_t size = 8u << 20;                                    /* recompiled code uses more stack than the original */
     void *stack = memalign(16, size);
-    int ok = stack && writes && OSCreateThread(&th, starting, 0, NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
+    int ok = stack && writes && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
     if (ok) OSResumeThread(&th);
     OSTime since = OSGetTime();
     unsigned before = 0;

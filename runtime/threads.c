@@ -239,7 +239,7 @@ static void thread_run(Thread *t) {
 static int entry(int n, void *t) { (void)n; thread_run(t); return 0; }
 static int host_start(Thread *t, uint32_t size) {
     t->host_stack = memalign(16, size);
-    if (!t->host_stack || !OSCreateThread(&t->host.os, entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_ANY)) return 0;
+    if (!t->host_stack || !OSCreateThread(&t->host.os, (OSThreadEntryPointFn)entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_ANY)) return 0;
     OSSetThreadRunQuantum(&t->host.os, QUANTUM);
     OSResumeThread(&t->host.os);
     return 1;

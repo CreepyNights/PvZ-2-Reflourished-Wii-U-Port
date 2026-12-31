@@ -97,15 +97,26 @@ def main():
     todo = [x for x in plan if not os.path.exists(x[2])]
     total, did, t0, lock = sum(x[3] for x in todo) or 1, [0, 0], time.time(), threading.Lock()
     print(f"{len(plan)} files, {len(todo)} to compile, {jobs} at a time" + (" (Ctrl+C stops; the same command goes on)" if todo else ""), flush=True)
-    stop = threading.Event()
+    stop, running = threading.Event(), {}
+
+    def slow():                                                      # which files take minutes, so that it does not look stuck
+        while not stop.wait(120):
+            with lock:
+                late = [f"{os.path.basename(u)} ({os.path.getsize(u) / 2**20:.0f} MiB, {(time.time() - t) / 60:.0f} min)" for u, t in running.items() if time.time() - t > 120]
+            if late:
+                print("\nstill on " + ", ".join(sorted(late)[:6]), flush=True)
+    threading.Thread(target=slow, daemon=True).start()
 
     def compile(x):
         if stop.is_set():
             return
         u, cc, o, size = x
+        with lock:
+            running[u] = time.time()
         sh(*cc, "-c", u, "-o", o + ".tmp", cwd=src)
         os.replace(o + ".tmp", o)
         with lock:
+            del running[u]
             did[0] += 1; did[1] += size
             t = time.time() - t0
             print(f"\r{did[0]} of {len(todo)}, {did[1] * 100 // total} %, {t / 60:.0f} min, about {t / did[1] * (total - did[1]) / 60:.0f} left   ", end="", flush=True)
@@ -118,6 +129,7 @@ def main():
         stop.set()
         ex.shutdown(cancel_futures=True)
         sys.exit(f"\n{str(e) or 'stopped; the same command goes on from here'}")
+    stop.set()
     keep = {os.path.basename(x[2]) for x in plan}
     for n in os.listdir(obj):                                        # objects of earlier versions of the same files
         if re.fullmatch(r"\w+\.[0-9a-f]{12}\.o(\.tmp)?", n) and n not in keep:

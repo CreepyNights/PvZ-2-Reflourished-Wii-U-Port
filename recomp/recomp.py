@@ -296,6 +296,10 @@ class Program:
     def in_code(self, va):
         return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
 
+    def at_least(self, va):
+        """Where the stretch of code that va is in starts"""
+        return next((s["sh_addr"] for s in self.code if s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"]), 1 << 62)
+
     def can_hook(self, va):
         return any(l.hookable and l.at <= va < l.image_end for l in self.libs)
 
@@ -1101,6 +1105,11 @@ def ended(word):
     return word & 0xfffffc1f in (0xd65f0000, 0xd61f0000) or word >> 26 == 5 or word >> 16 == 0 or word & 0xffe0001f == 0xd4200000 or word in (0xd503201f, 0xd65f0bff)
 
 
+def saves(word):
+    """Whether this is how functions usually begin: stp ..., [sp, #-n]! or sub sp, sp, #n"""
+    return word & 0xffc003e0 == 0xa98003e0 or word & 0xffc003ff == 0xd10003ff
+
+
 def by_number(lib):
     """Places of the game that the mod names by their distance from its start, as numbers in its code and
     data: it calls and replaces functions that way, and nothing else says that they are functions."""
@@ -1147,20 +1156,26 @@ def gaps(lib, md, funcs):
                 if w == 0xd503201f or w >> 16 == 0:                  # padding
                     at += 4
                     continue
-                size = extent(lib, md, at, [end], {}) or 4
-                out[at] = size = min(size, end - at)
+                size = min(extent(lib, md, at, [end], {}), end - at)
+                if not size:                                         # not an instruction
+                    at += 4
+                    continue
+                first = at
                 words = struct.unpack(f"<{size // 4}I", lib.read(at, size // 4 * 4))
                 last = words[0]                                      # before any padding
                 for n in range(1, len(words)):                       # a call that never returns can end a function without a ret
                     w = words[n]
                     if w == 0xd503201f:
                         continue
-                    saves = w & 0xffc003e0 == 0xa98003e0 or w & 0xffc003ff == 0xd10003ff   # stp ..., [sp, #-n]! or sub sp, sp, #n
-                    if (last >> 26 == 0x25 or ended(last)) and (saves or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0):
+                    if (last >> 26 == 0x25 or ended(last)) and (saves(w) or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0):
                         t = at + 4 * n                               # to its own end: the rest may be many functions
                         out[t] = min(extent(lib, md, t, [end], {}) or 4, size - 4 * n)
+                        if first == at:
+                            first = t
                     last = w
-                at += max(size, 4)
+                if last >> 26 == 0x25 or ended(last):                # code that runs into something else is data
+                    out[at] = first - at if first > at and size > 16384 else size
+                at += size
             if k < len(known):
                 at = max(at, sum(known[k]))
                 k += 1
@@ -1176,11 +1191,20 @@ def translate(a):
     pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
     named = by_number(lib)
     starts = sorted(lib.funcs)
-    def fits(t, first=starts):                                       # inside a known function, only right after an end
-        k = bisect.bisect_right(first, t) - 1
-        return t in lib.funcs or k < 0 or t >= first[k] + lib.funcs[first[k]] or ended(int.from_bytes(lib.read(t - 4, 4), "little"))
+    word = lambda t: int.from_bytes(lib.read(t, 4), "little")
+
+    def inside(t):
+        """Whether t is in a known function, past its start"""
+        k = bisect.bisect_right(starts, t) - 1
+        return k >= 0 and starts[k] < t < starts[k] + lib.funcs[starts[k]]
+
+    def begins(t):
+        """Whether t looks like the start of a function: after the end of another and, if tables say it is inside one, saving registers"""
+        after = t - 4 < lib.at_least(t) or ended(word(t - 4))
+        return t in lib.funcs or (after and saves(word(t)) if inside(t) else after or saves(word(t)))
     known = named & set(starts)
-    pointers |= {t for t in named - known if fits(t)}
+    new = {t for t in named - known - pointers if begins(t)}
+    pointers |= new
     # Data taken for code can call the middle of a function, whose jumps back would then ask for more and
     # more of its middle: what such code wants must look like a function
     doubtful, middle = set(), set()
@@ -1193,9 +1217,11 @@ def translate(a):
         chunks = [jobs[k:k + 200] for k in range(0, len(jobs), 200)]
         for n, res in enumerate(pool.imap_unordered(worker, chunks) if pool else map(worker, chunks)):
             for va, text, calls, why, any_ in res:
+                if any_ and va in doubtful and len(text) > 400000:   # a jump to anywhere in it: hours for the compiler
+                    text, calls, why, any_ = f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{va:#x}: a jump not recognised"); }}\n', set(), "a long one with a jump not recognised", 0
                 done[va] = text
                 if va in doubtful:
-                    middle |= {t for t in calls if lib.in_code(t) and not fits(t)}
+                    middle |= {t for t in calls if lib.in_code(t) and not begins(t)}
                     calls = calls - middle
                 wanted |= calls
                 if any_:
@@ -1209,16 +1235,20 @@ def translate(a):
             size = extent(lib, md, t, starts)
             if size:
                 todo[t] = size
-            elif t not in pointers:
+            elif t in wanted:
                 errs[t] = "a call outside the code"
                 done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: not code"); }}\n'
         guessed += len(todo)
-        doubtful |= {t for t in todo if not fits(t)}
+        doubtful |= {t for t in todo if t in new or inside(t)}
         sizes.update(todo)
         if not todo and swept is None and named:                     # what the mod could still ask for in some other way
             todo = {t: n for t, n in gaps(lib, md, {**lib.funcs, **sizes}).items() if t not in done and lib.can_hook(t)}
             swept = len(todo)
             doubtful |= set(todo)
+        for t in [t for t in todo if t in doubtful and todo[t] > 65536]:
+            errs[t] = "too long to be a function"
+            done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: too long to be a function"); }}\n'
+            del todo[t]
     for t in sorted(middle - set(done)):
         done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: the middle of a function"); }}\n'
     if pool:

@@ -47,8 +47,33 @@ extern int __android_log_print(int, const char *, const char *, ...);
 extern void glGenTextures(int, unsigned *);
 extern void glGetShaderiv(unsigned, unsigned, int *);
 extern const unsigned char *glGetString(unsigned);
-extern int slCreateEngine(void *, unsigned, void *, unsigned, void *, void *);
-extern const void *const SL_IID_PLAY, *const SL_IID_ENGINE;
+extern int nanosleep(const long *, long *);
+/* the sound, as a mixer uses it: three buffers in a queue, and a call for each one that is played */
+typedef int (*const *const *Sl)();
+extern int slCreateEngine(Sl *, unsigned, void *, unsigned, void *, void *);
+extern const void *const SL_IID_PLAY, *const SL_IID_ENGINE, *const SL_IID_BUFFERQUEUE, *const SL_IID_ANDROIDCONFIGURATION;
+static short wave[3][2 * 480];
+static volatile int played;
+static void next(Sl queue, void *mine) { if (mine == wave && (*queue)[0](queue, wave[played++ % 3], (unsigned)sizeof wave[0])) played = -99999; }
+static int sound(void) {
+    Sl engine, make, mix, player, play, queue, setup, again;
+    unsigned from[2] = { 0x800007bd, 3 }, pcm[7] = { 2, 2, 48000000, 16, 16, 3, 2 }, state[2];
+    void *to[2] = { 0, 0 }, *source[2] = { from, pcm };
+    const void *ids[2] = { SL_IID_BUFFERQUEUE, SL_IID_ANDROIDCONFIGURATION };
+    unsigned yes[2] = { 1, 1 };
+    int bad = 0;
+    for (int k = 0, y = 0, dy = 3000; k < 3 * 480; k++) { wave[k / 480][2 * (k % 480)] = wave[k / 480][2 * (k % 480) + 1] = (short)y; if (y + dy > 9000 || y + dy < -9000) dy = -dy; y += dy / 4; }
+    bad |= slCreateEngine(&engine, 0, 0, 0, 0, 0) || (*engine)[0](engine, 0) || (*engine)[3](engine, SL_IID_ENGINE, &make);
+    bad |= (*make)[7](make, &mix, 0, 0, 0) << 1 || (*mix)[0](mix, 0);
+    bad |= (*make)[2](make, &player, source, to, 2, ids, yes) << 2;
+    bad |= (*player)[3](player, SL_IID_ANDROIDCONFIGURATION, &setup) << 3 | (*setup)[0](setup, "androidPlaybackStreamType", from, 4) << 4 | (*player)[0](player, 0) << 5;
+    bad |= (*player)[3](player, SL_IID_PLAY, &play) << 6 | (*player)[3](player, SL_IID_BUFFERQUEUE, &queue) << 7 | (*queue)[3](queue, next, wave) << 8;
+    for (int k = 0; k < 3; k++) bad |= (*queue)[0](queue, wave[k], (unsigned)sizeof wave[k]) << 9;
+    bad |= ((*queue)[0](queue, wave[0], (unsigned)sizeof wave[0]) != 7) << 10 | (*queue)[2](queue, state) << 11 | (state[0] != 3) << 12 | (*play)[0](play, 3) << 13;
+    for (int k = 0; k < 4000 && played >= 0 && played < 12; k++) { long t[2] = { 0, 1000000 }; nanosleep(t, 0); }
+    if (played < 12) bad |= 1 << 14;
+    return bad;
+}
 extern unsigned long pthread_self(void);
 __asm__(".text\n nop\n secret: add w0, w0, #42\n ret\n nop\n secret2: add w0, w0, #53\n ret\n"
         /* a function with numbers among its instructions, after which comes one that is only named by adrp and add */
@@ -97,7 +122,7 @@ static void created(JNIEnv *e, jobject o) {
     unsigned t[2] = { 0, 0 }; int ok = 0;
     glGenTextures(2, t); glGetShaderiv(5, 0x8b81, &ok);
     note("textures", t[0] && t[1] && t[0] != t[1]); note("compiled", ok);
-    void *engine; note("sound", slCreateEngine(&engine, 0, 0, 0, 0, 0)); note("interfaces", SL_IID_PLAY != SL_IID_ENGINE && *(long *)SL_IID_PLAY != *(long *)SL_IID_ENGINE);
+    note("sound", sound()); note("interfaces", SL_IID_PLAY != SL_IID_ENGINE && *(long *)SL_IID_PLAY != *(long *)SL_IID_ENGINE);
     __android_log_print(4, "game", "%s", (const char *)glGetString(0x1f02));
 }
 static void changed(JNIEnv *e, jobject o, jint w, jint h) {

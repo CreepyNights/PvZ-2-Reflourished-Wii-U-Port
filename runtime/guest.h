@@ -19,7 +19,7 @@
 #endif
 typedef union { FREG_S; double d; uint64_t raw; uint64_t q[2]; uint32_t w[4]; uint16_t h[8]; uint8_t b[16];
                 float fs[4]; double fd[2]; } freg;
-typedef struct { uint64_t x[32]; freg f[32]; uint64_t tls; } Ctx;   /* x[31] is sp; tls is tpidr_el0 */
+typedef struct { uint64_t x[32]; freg f[32]; uint64_t tls; uint32_t nzcv; } Ctx;   /* x[31] is sp; tls is tpidr_el0 */
 typedef struct { uint32_t va; void (*fn)(Ctx *); const char *name; } GuestFn;
 typedef struct { uint32_t at, target; } GuestReloc;
 
@@ -175,13 +175,13 @@ static inline uint32_t fcvtzs32(double v) { return v != v ? 0 : v >= 2147483647.
 static inline uint32_t fcvtzu32(double v) { return !(v > 0) ? 0 : v >= 4294967295.0 ? 0xffffffffu : (uint32_t)v; }
 static inline uint64_t fcvtzs64(double v) { return v != v ? 0 : v >= 9223372036854775808.0 ? INT64_MAX : v <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (uint64_t)(int64_t)v; }
 static inline uint64_t fcvtzu64(double v) { return !(v > 0) ? 0 : v >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)v; }
-#define SNANf(v) (!(f2bits32(v) >> 22 & 1))                      /* a signalling NaN is never ignored */
+#define SNANf(v) (!(f2bits32(v) >> 22 & 1))                      /* a signalling NaN is never ignored, and comes out quiet */
 #define SNAN(v) (!(f2bits64(v) >> 51 & 1))
 #define MINMAX(sfx, T) \
 static inline T g_fmin##sfx(T a, T b) { return a != a ? a : b != b ? b : a == b ? (__builtin_signbit(a) ? a : b) : a < b ? a : b; } \
 static inline T g_fmax##sfx(T a, T b) { return a != a ? a : b != b ? b : a == b ? (__builtin_signbit(a) ? b : a) : a > b ? a : b; } \
-static inline T g_fminnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a : b) : b != b ? (SNAN##sfx(b) ? b : a) : g_fmin##sfx(a, b); } \
-static inline T g_fmaxnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a : b) : b != b ? (SNAN##sfx(b) ? b : a) : g_fmax##sfx(a, b); }
+static inline T g_fminnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a + a : b) : b != b ? (SNAN##sfx(b) ? b + b : a) : g_fmin##sfx(a, b); } \
+static inline T g_fmaxnm##sfx(T a, T b) { return a != a ? (SNAN##sfx(a) ? a + a : b) : b != b ? (SNAN##sfx(b) ? b + b : a) : g_fmax##sfx(a, b); }
 MINMAX(, double) MINMAX(f, float)
 #define VSH(w) \
 static inline uint##w##_t g_ushl##w(uint##w##_t v, int n) { \
@@ -197,6 +197,50 @@ static inline int##w##_t g_rshr##w##_s(uint##w##_t v, int n) { \
 RSHR(8) RSHR(16) RSHR(32) RSHR(64)
 static inline int64_t g_absdiff(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
 static inline int64_t g_sat(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+static inline uint64_t g_satu(uint64_t v, uint64_t hi) { return v > hi ? hi : v; }
+static inline uint64_t g_uqadd64(uint64_t a, uint64_t b) { return a + b < a ? ~0ull : a + b; }
+static inline uint64_t g_uqsub64(uint64_t a, uint64_t b) { return a < b ? 0 : a - b; }
+static inline uint64_t g_sqadd64(uint64_t a, uint64_t b) { uint64_t r = a + b; return ~(a ^ b) & (a ^ r) & 1ull << 63 ? (a >> 63) + (~0ull >> 1) : r; }
+static inline uint32_t g_sqadd32(uint32_t a, uint32_t b) { return (uint32_t)g_sat((int64_t)(int32_t)a + (int32_t)b, INT32_MIN, INT32_MAX); }
+static inline uint32_t g_sqsub32(uint32_t a, uint32_t b) { return (uint32_t)g_sat((int64_t)(int32_t)a - (int32_t)b, INT32_MIN, INT32_MAX); }
+static inline uint64_t g_suqadd64(uint64_t t, uint64_t u) { return u > (~0ull >> 1) - t ? ~0ull >> 1 : t + u; }
+static inline uint64_t g_usqadd64(uint64_t t, uint64_t s) { return s >> 63 ? (t < 0 - s ? 0 : t + s) : t + s < t ? ~0ull : t + s; }
+static inline uint64_t g_sqsub64(uint64_t a, uint64_t b) { uint64_t r = a - b; return (a ^ b) & (a ^ r) & 1ull << 63 ? (a >> 63) + (~0ull >> 1) : r; }
+
+/* shift by n, right if negative; v is a lane of w bits, extended */
+static inline uint64_t g_shift(uint64_t v, int n, int w, int sg, int rnd, int sat) {
+    uint64_t neg = sg ? 0 - (v >> 63) : 0, r;
+    if (n < 0) {
+        if (n < -w) return rnd ? 0 : neg;
+        r = n == -64 ? neg : v >> -n | (n == 0 ? 0 : neg << (64 + n));
+        return r + (rnd ? v >> (-n - 1) & 1 : 0);
+    }
+    if (!sat) return n < w ? v << n : 0;
+    uint64_t top = !sg ? ~0ull >> (64 - w) : (~0ull >> (65 - w)) ^ neg;
+    if (!v) return 0;
+    if (n >= w) return top;
+    r = v << n;
+    if (w == 64) return (sg ? r >> n | (n ? (0 - (r >> 63)) << (64 - n) : 0) : r >> n) == v ? r : top;
+    return neg ? ((int64_t)r < (int64_t)top ? top : r) : r > top ? top : r;
+}
+static inline uint16_t g_pmul8(uint8_t a, uint8_t b) {           /* a product without carries */
+    uint32_t r = 0;
+    for (int i = 0; i < 8; i++) r ^= b >> i & 1 ? (uint32_t)a << i : 0;
+    return (uint16_t)r;
+}
+#define FMULX(sfx, T) \
+static inline T g_fmulx##sfx(T a, T b) { \
+    T r = a * b; \
+    return r != r && a == a && b == b ? __builtin_copysign##sfx(2, a) * __builtin_copysign##sfx(1, b) : r; } \
+static inline T g_frecps##sfx(T a, T b) { \
+    return a * b != a * b && a == a && b == b ? 2 : __builtin_fma##sfx(-a, b, 2); } \
+static inline T g_frsqrts##sfx(T a, T b) {                        /* (3 - ab) / 2, rounded once */ \
+    if (a * b != a * b && a == a && b == b) return (T)1.5; \
+    return __builtin_fabs##sfx(a) > 1 ? __builtin_fma##sfx(-a / 2, b, (T)1.5) : __builtin_fma##sfx(-a, b / 2, (T)1.5); }
+FMULX(, double) FMULX(f, float)
+double g_frecpe(double v), g_frsqrte(double v);                  /* the 8-bit estimates every ARM gives */
+float g_frecpef(float v), g_frsqrtef(float v);
+uint32_t g_urecpe(uint32_t v), g_ursqrte(uint32_t v);
 
 /* Load/store-exclusive: the store is a compare-and-swap against the value the load read. A 32-bit CPU
  * has no 64-bit swap, so those take a lock, as ordered 64-bit stores do; plain ones to the same address

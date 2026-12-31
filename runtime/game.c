@@ -444,6 +444,7 @@ static void drawing(Ctx *c) {                                    /* what GLSurfa
         if (!jni_run(c, VIEW, "Native_onDrawFrame", is.view, 0, 0, 0)) { SAY("the game has no Native_onDrawFrame"); break; }
         if (host.show) host.show();
         uint32_t n = GET(frames) + 1;
+        gl_frame(n);
         SET(frames, n);
         if (n == 1) SAY("start: first frame done");
         if (!(n % 128)) save_settings();

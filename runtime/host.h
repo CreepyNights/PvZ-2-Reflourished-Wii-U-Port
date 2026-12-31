@@ -19,7 +19,11 @@ typedef struct { const char *name; void (*fn)(Ctx *); } HostFn;
 extern const HostFn *const host_core, host_text[], host_file[], host_sys[], host_zlib[], host_threads[];
 extern const HostFn host_gl[] __attribute__((weak));             /* only in programs that draw */
 extern const unsigned host_gl_count __attribute__((weak));
+extern const HostFn host_sound[] __attribute__((weak));          /* only in programs that sound */
+extern const unsigned host_sound_count __attribute__((weak));
 extern const unsigned host_core_count, host_text_count, host_file_count, host_sys_count, host_zlib_count, host_threads_count;
+
+void gl_frame(uint32_t n);                                       /* after frame n, counted from 1 */
 
 uint32_t guest_block(uint32_t size, uint32_t align);             /* the guest's malloc and free */
 void guest_unblock(uint32_t a);
@@ -47,7 +51,13 @@ int errno_linux(int host);                                       /* the numbers 
 uint32_t host_data(const char *name);                            /* variables the guest imports; 0: unknown */
 extern char guest_root[256];                                     /* the folder that is the guest's "/" */
 extern void (*host_halt)(void);                                  /* what a thread does after a fatal error; NULL: abort */
-void guest_where(uint32_t pc, uint32_t sp);                      /* says which guest functions a PowerPC stack is in */
+void guest_where(uint32_t pc, uint32_t sp, int most);            /* says which guest functions a PowerPC stack is in */
+void guest_asked(uint32_t block, int most);                      /* says what a thread asked of Android last */
+uint32_t threads_block(uint32_t sp);                             /* the block of the thread with this PowerPC stack */
+#define TLS_SIZE 512                                             /* that block: Android's part, ours from 128 on, and from 256 what it asked */
+int host_readable(uint32_t a, uint32_t n);                       /* whether reading there is safe */
+extern uint64_t host_read, host_read_time;                       /* bytes read from files so far, and nanoseconds in it */
+extern uint32_t host_reads;                                      /* how many times */
 int host_path(char *out, uint32_t size, const char *guest);      /* 0: too long */
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size);
 uint32_t thread_id(Ctx *c);

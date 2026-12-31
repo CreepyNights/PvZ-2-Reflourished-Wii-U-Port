@@ -22,6 +22,7 @@ except ModuleNotFoundError as e:
     sys.exit(f"Falta el modulo de Python '{e.name}'. Instalalo con:\n"
              "  python -m pip install capstone pyelftools")
 from neon import Vec, FMINMAX, ROUND, TOINT
+from flow import (Flow, decode, NAME, ENDS, HOOKERS, NOP, SP, LR, FLAGS, ARGS, RESULTS, LOST, NEVER_BACK, CALLS, MAY_JUMP, bits, beside_code, by_number, ended, saves)
 
 OP_REG, OP_IMM, OP_MEM, OP_FP = A.ARM64_OP_REG, A.ARM64_OP_IMM, A.ARM64_OP_MEM, A.ARM64_OP_FP
 SFT = {A.ARM64_SFT_LSL: "lsl", A.ARM64_SFT_LSR: "lsr", A.ARM64_SFT_ASR: "asr", A.ARM64_SFT_ROR: "ror"}
@@ -38,14 +39,15 @@ LOADS = {"ldr": None, "ldur": None, "ldrb": "u8", "ldurb": "u8", "ldrh": "u16", 
 STORES = {"str": None, "stur": None, "strb": "u8", "sturb": "u8", "strh": "u16", "sturh": "u16",
           "stlr": None, "stlrb": "u8", "stlrh": "u16"}
 NOPS = {"nop", "bti", "paciasp", "autiasp", "hint", "prfm", "prfum", "pacibsp", "autibsp", "pacia1716", "pacib1716", "autia1716", "autib1716", "xpaclri",
-        "ic", "dc"}                                                  # there is no code to keep out of the cache
-HOOKERS = {"A64HookFunction", "A64HookFunctionV"}                    # they overwrite ARM64 code: the runtime has its own
+        "ic", "dc", "sev", "sevl"}                                   # there is no code to keep out of the cache
 FP2 = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
 VECTOR_ONLY = {"fabd", "faddp", "addp", "cmeq", "cmhi", "cmhs", "cmgt", "cmge", "cmlt", "cmle", "cmtst", "shl", "ushr", "sshr",
-               "usra", "ssra", "ushl", "sshl", "fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle", "fmaxnmp", "fminnmp", "fmaxp", "fminp"}
+               "usra", "ssra", "ushl", "sshl", "fcmeq", "fcmgt", "fcmge", "fcmlt", "fcmle", "fmaxnmp", "fminnmp", "fmaxp", "fminp",
+               "sqadd", "uqadd", "sqsub", "uqsub", "sqdmulh", "sqrdmulh", "sqxtn", "uqxtn", "sqxtun", "urshr", "srshr", "ursra", "srsra", "sli", "sri",
+               "uqshrn", "uqrshrn", "sqshrn", "sqrshrn", "sqshrun", "sqrshrun", "srshl", "urshl", "sqshl", "uqshl", "sqrshl", "uqrshl", "sqshlu",
+               "sqabs", "sqneg", "suqadd", "usqadd", "sqdmull", "sqdmlal", "sqdmlsl", "facge", "facgt", "fmulx", "frecps", "frsqrts", "frecpe", "frsqrte"}
 
-ARGS = {("x", n) for n in range(9)} | {("f", n) for n in range(8)}      # x8: hidden result pointer
-RESULTS = {("x", 0), ("x", 1)} | {("f", n) for n in range(4)}
+SETJMP = {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"}
 
 
 class Unsupported(Exception):
@@ -254,7 +256,7 @@ class Program:
         self.libs, self.imports, index = libs, [], {}
         self.image_end = max(l.image_end for l in libs)              # imports get addresses after the image, 16 bytes each
         by_name = {l.soname: l for l in libs}
-        self.order, seen, self.literals = [], set(), frozenset()
+        self.order, seen, self.literals, self.refs = [], set(), frozenset(), []
 
         def visit(l):                                                # constructors: a library's needs come first
             if l.soname not in seen:
@@ -280,12 +282,13 @@ class Program:
                 return self.image_end + 16 * index[name, kind]
             l.link(find)
         merge = lambda k: {x: y for l in libs for x, y in getattr(l, k).items()}
-        self.funcs, self.names, self.plt = merge("funcs"), merge("names"), merge("plt")
+        self.funcs, self.names, self.plt, self.got = merge("funcs"), merge("names"), merge("plt"), merge("got")
         self.segs, self.code, self.relocs = ([x for l in libs for x in getattr(l, k)] for k in ("segs", "code", "relocs"))
         self.odd_relocs = sum((l.odd_relocs for l in libs), collections.Counter())
         for l in libs:
             l.hookable = any(HOOKERS & x.exports.keys() for x in libs) and not HOOKERS & l.exports.keys() and l.soname != "libc++_shared.so"
             l.imports, l.callee, l.import_name = self.imports, self.callee, self.import_name
+        self.ranges = [(s["sh_addr"], s["sh_addr"] + s["sh_size"]) for s in self.code]
 
     def read(self, va, n):
         for l in self.libs:
@@ -294,11 +297,14 @@ class Program:
         raise ValueError(hex(va))
 
     def in_code(self, va):
-        return any(s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"] for s in self.code)
+        for a, b in self.ranges:
+            if a <= va < b:
+                return True
+        return False
 
-    def at_least(self, va):
-        """Where the stretch of code that va is in starts"""
-        return next((s["sh_addr"] for s in self.code if s["sh_addr"] <= va < s["sh_addr"] + s["sh_size"]), 1 << 62)
+    def stretch(self, va):
+        """Where the stretch of code that va is in starts and ends"""
+        return next(((a, b) for a, b in self.ranges if a <= va < b), None)
 
     def can_hook(self, va):
         return any(l.hookable and l.at <= va < l.image_end for l in self.libs)
@@ -324,154 +330,49 @@ class Code(dict):
         self.data = lambda: data
 
 
-class Word:
-    """Data between a function's instructions, or a word that is no instruction: the program must not get there"""
-    mnemonic, operands, op_str = ".word", (), ""
-
-    def __init__(self, va):
-        self.address = va
-
-
-def literal(i):
-    """The addresses of the words that an ldr reads from beside the code"""
-    if i.mnemonic not in ("ldr", "ldrsw") or i.operands[1].type != OP_IMM:
-        return ()
-    n = {"x": 8, "d": 8, "q": 16}.get(i.op_str[0], 4) if i.mnemonic == "ldr" else 4
-    return range(i.operands[1].imm, i.operands[1].imm + n, 4)
+class Odd:
+    """What a piece of code that does not keep to the calling convention needs: registers, as bits"""
+    def __init__(self, start=0, end=0, to=(), back=()):
+        self.start, self.end = start, end                            # expected in the Ctx at the start; to leave there at the end
+        self.to, self.back = dict(to), dict(back)                    # by address: to leave for it; to take back from it
 
 
-class Fn:
-    def __init__(self, lib, md, va, size):
-        self.lib, self.va, self.end = lib, va, va + size
-        self.ins, code, data, self.unknown = [], lib.read(va, size), set(), []
-        while len(self.ins) * 4 < size:
-            for i in md.disasm(code[len(self.ins) * 4:], va + len(self.ins) * 4):
-                if i.address not in data:
-                    data.update(literal(i))
-                self.ins.append(i)
-            if len(self.ins) * 4 < size:
-                self.ins.append(Word(va + len(self.ins) * 4))
-                if self.ins[-1].address not in data:
-                    self.unknown.append(f"undecodable word at {self.ins[-1].address:#x}")
-        if data:
-            self.ins = [Word(i.address) if i.address in data else i for i in self.ins]
-        self.used, self.fused, self.written = set(), set(), set()
+class Fn(Flow):
+    names = {}                                # capstone's number of a register -> what reg() says, its bit, and the width of the view
+
+    def __init__(self, lib, va, size, loose=False, odd=None):
+        """loose: no table says that a function starts here, and size is only how far it could go"""
+        self.lib, self.va, self.loose, self.rules = lib, va, loose, odd or Odd()
+        self.unknown, self.odd, self.consts, self.leaves, self.looks = [], [], None, {}, 0
+        self.used = self.written = self.partial = 0
         self.fkind = {}                       # FP register -> widths this function uses it with
         self.flag = None                      # (kind, width) of the last flag setter in this block
-        self.calls = set()
-        self.odd = []                         # why a jump was not recognised
-        self.jumps = {i.address: self.jump(k) for k, i in enumerate(self.ins) if i.mnemonic == "br"}
+        self.calls, self.ends = set(), set()  # what it calls or jumps to; what it only jumps to
+        self.reached(size) if loose else self.all_of(size)
         self.anywhere = "?" in self.jumps.values()
-
-    # ---- br: a switch, or a tail call through a pointer
-    def writer(self, k, n):
-        """Index of the last instruction before k that sets general register n"""
-        for j in range(k - 1, -1, -1):
-            i = self.ins[j]
-            if i.operands and i.operands[0].type == OP_REG and not i.mnemonic.startswith(("st", "cmp", "cmn", "tst", "cb", "tb", "ccm", "b")):
-                regs = [i.operands[0].reg] + ([i.operands[1].reg] if i.mnemonic.startswith("ldp") else [])
-                if any(self.num(i, r) == n for r in regs):
-                    return j
-        return None
-
-    @staticmethod
-    def num(i, r):
-        n = {"fp": "x29", "lr": "x30"}.get(i.reg_name(r), i.reg_name(r) or "")
-        return int(n[1:]) if n[:1] in ("x", "w") and n[1:].isdigit() else None
-
-    def constant(self, k, n):
-        """The address an adr, adrp or adrp + add leaves in register n before instruction k"""
-        j = self.writer(k, n)
-        if j is None:
-            return None
-        i = self.ins[j]
-        if i.mnemonic in ("adr", "adrp"):
-            return i.operands[1].imm
-        if i.mnemonic == "add" and i.operands[2].type == OP_IMM:
-            base = self.constant(j, self.num(i, i.operands[1].reg))
-            return None if base is None else base + i.operands[2].imm
-        return None
-
-    def jump(self, k):
-        """The targets of the br at k; None for a tail call; "?" when it looks like a switch but is not
-        one of the shapes compilers make, and then every instruction must stay reachable."""
-        i = self.ins[k]
-        j = self.writer(k, self.num(i, i.operands[0].reg))
-        if j is None or self.ins[j].mnemonic != "add" or self.ins[j].operands[2].type != OP_REG:
-            return None
-        a = self.ins[j]
-        for x, y in ((1, 2), (2, 1)):
-            e = self.writer(j, self.num(a, a.operands[y].reg))
-            base = self.constant(j, self.num(a, a.operands[x].reg))
-            if e is None or base is None or self.ins[e].operands[-1].type != OP_MEM or not self.ins[e].operands[-1].mem.index:
-                continue
-            ld = self.ins[e]
-            size = {"ldrb": 1, "ldrh": 2, "ldrsb": 1, "ldrsh": 2, "ldrsw": 4, "ldr": 4}.get(ld.mnemonic)
-            table = self.constant(e, self.num(ld, ld.operands[-1].mem.base))
-            if not size or table is None:
-                continue
-            # the sign may come from the load or, in GCC's code, from the addition
-            signed = ld.mnemonic.startswith("ldrs") or size == 4 or a.operands[y].ext in (A.ARM64_EXT_SXTB, A.ARM64_EXT_SXTH, A.ARM64_EXT_SXTW)
-            shift = a.operands[y].shift.value
-            idx, limit = self.num(ld, ld.operands[-1].mem.index), None
-            for b in range(e - 1, max(e - 40, -1), -1):
-                c = self.ins[b]
-                if c.mnemonic == "cmp" and c.operands[1].type == OP_IMM and self.num(c, c.operands[0].reg) == idx and \
-                        next((x.mnemonic for x in self.ins[b + 1:e + 1] if x.mnemonic.startswith("b.")), "") in ("b.hi", "b.ls", "b.hs", "b.lo"):
-                    limit = c.operands[1].imm + 1                    # one more than there is after b.hs or b.lo
-                    strict = next(x.mnemonic for x in self.ins[b + 1:] if x.mnemonic.startswith("b.")) in ("b.hi", "b.ls")
-                    limit -= not strict
-                    break
-            out, whole = [], True
-            for n in range(4096):                                    # past the limit, every entry that fits: it only adds cases
-                try:
-                    t = base + (int.from_bytes(self.lib.read(table + n * size, size), "little", signed=signed) << shift)
-                except ValueError:
-                    break
-                if t == self.end:                                    # a case the compiler knew impossible: nothing there
-                    continue
-                if not self.va <= t < self.end or t & 3:
-                    whole = n >= (limit or 0)
-                    break
-                out.append(t)
-            if out and whole:                                        # else not the table it seemed: stay safe
-                return sorted(set(out))
-            self.odd.append(f"entry {n} of {limit} leads to {t - self.va:+#x} in {self.end - self.va:#x}")
-        self.odd = self.odd or [" ".join(x.mnemonic for x in self.ins[max(0, k - 9):k + 1])]
-        return "?"
-
-    def targets(self, i):
-        """Addresses inside this function that i can jump to"""
-        if i.mnemonic == "br":
-            t = self.jumps[i.address]
-            t = t if isinstance(t, list) else []
-        else:
-            t = [i.operands[-1].imm] if is_branch(i) else []
-        return [x for x in t if self.va <= x < self.end]
 
     # ---- operands
     def reg(self, i, r):
         """(kind, number, width)"""
-        n = i.reg_name(r)
-        n = {"fp": "x29", "lr": "x30"}.get(n, n)
-        if n in ("xzr", "wzr"):
-            return "z", 0, 64 if n[0] == "x" else 32
-        if n in ("sp", "wsp"):
-            self.used.add(31)
-            return "g", 31, 64 if n == "sp" else 32
-        if n[0] in "xw":
-            self.used.add(int(n[1:]))
-            return "g", int(n[1:]), 64 if n[0] == "x" else 32
-        if n[0] in "qbh":
-            self.fused.add(int(n[1:]))
-            self.fkind.setdefault(int(n[1:]), set()).add(128)
-            return "f", int(n[1:]), {"q": 128, "h": 16, "b": 8}[n[0]]
-        if n[0] in "sd":
-            w = 32 if n[0] == "s" else 64
-            self.fused.add(int(n[1:]))
-            self.fkind.setdefault(int(n[1:]), set()).add(w)
-            return "f", int(n[1:]), w
-        raise Unsupported(f"{i.mnemonic} {i.op_str}: vector register {n}")
+        e = self.names.get(r)
+        if e is None:
+            n = NAME[r]
+            if n in ("xzr", "wzr"):
+                e = ("z", 0, 64 if n[0] == "x" else 32), 0, 0
+            elif n in ("sp", "wsp"):
+                e = ("g", 31, 64 if n == "sp" else 32), SP, 0
+            elif n[0] in "xw":
+                e = ("g", int(n[1:]), 64 if n[0] == "x" else 32), 1 << int(n[1:]), 0
+            elif n[0] in "qbhsd":
+                w = {"q": 128, "d": 64, "s": 32, "h": 16, "b": 8}[n[0]]
+                e = ("f", int(n[1:]), w), 1 << 32 + int(n[1:]), w if w in (32, 64) else 128
+            else:
+                raise Unsupported(f"{i.mnemonic} {i.op_str}: vector register {n}")
+            self.names[r] = e
+        self.used |= e[1]
+        if e[2]:
+            self.fkind.setdefault(e[0][1], set()).add(e[2])
+        return e[0]
 
     def rd(self, i, r):
         k, n, w = self.reg(i, r)
@@ -487,7 +388,7 @@ class Fn:
         k, n, w = self.reg(i, r)
         if k == "z":
             return f"(void)({e});"
-        self.written.add(("f" if k == "f" else "x", n))
+        self.written |= 1 << (32 + n if k == "f" else n)
         if k == "f":
             return f"f{n}.s = {e};@Z{n}s@" if w == 32 else f"f{n}.d = {e};@Z{n}d@"
         return f"x{n} = {e};" if w == 64 else f"x{n} = (uint32_t)({e});"
@@ -534,10 +435,10 @@ class Fn:
     def load(self, i, r, ty, addr):
         k, n, w = self.reg(i, r)
         if w == 128:
-            self.written.add(("f", n))
+            self.written |= 1 << 32 + n
             return f"f{n}.q[0] = ldu64({addr}); f{n}.q[1] = ldu64({addr} + 8);"
         if k == "f" and w < 32:
-            self.written.add(("f", n))
+            self.written |= 1 << 32 + n
             return f"f{n}.raw = ldu{w}({addr}); f{n}.q[1] = 0;"
         if k == "f":
             return self.wr(i, r, f"ldf{w}({addr})")
@@ -562,6 +463,7 @@ class Fn:
     # ---- flags
     def setf(self, kind, w, a, b):
         self.flag = (kind, w)
+        self.written |= FLAGS
         if kind == "fcmp":
             return f"{{ {'float' if w == 32 else 'double'} a_ = {a}, b_ = {b}; fa{w} = a_; fb{w} = b_; nzcv = f_fcmp(a_, b_); }}"
         return f"ga{w} = {a}; gb{w} = {b}; nzcv = f_{kind}{w}(ga{w}, gb{w});"
@@ -570,6 +472,7 @@ class Fn:
         c = {"cs": "hs", "cc": "lo"}.get(c, c)
         if c in ("al", "nv"):
             return "1"
+        self.used |= FLAGS
         if self.flag:
             kind, w = self.flag
             a, b, s = f"ga{w}", f"gb{w}", f"(int{w}_t)"
@@ -590,17 +493,21 @@ class Fn:
 
     # ---- control flow
     def goto(self, t):
-        if self.va <= t < self.end:
-            return f"{{ @INTO{t:x}@ goto L{t:x}; }}"
-        return self.tail(t)
+        return f"{{ @INTO{t:x}@ goto L{t:x}; }}" if t in self.where else self.tail(t)
 
     def tail(self, t):
-        return f"{{ @CALL@ {self.direct(t)}(c); return; }}"
+        name = self.direct(t)
+        self.ends.add(t)
+        return f"{{ @CALL@{self.extra(t)} {name}(c); return; }}"
+
+    def extra(self, t):
+        return f" @TO{t:x}@" if t in self.rules.to else ""
 
     def direct(self, t):
         name, t = self.lib.callee(t)
         if t is not None:
             self.calls.add(t)
+            self.leaves.setdefault(self.k, []).append(t)
         return name
 
     def one(self, i):
@@ -626,7 +533,8 @@ class Fn:
         if m == "bl" and self.sets_jump(i):
             return self.setjmp(i)
         if m == "bl":
-            return f"@CALL@ {self.direct(o[0].imm)}(c); @GET@"
+            t = o[0].imm
+            return f"@CALL@{self.extra(t)} {self.direct(t)}(c); @GET@" + (f" @BACK{t:x}@" if t in self.rules.back else "")
         if m == "blr":
             return f"{{ uint32_t t_ = (uint32_t){self.rd(i, o[0].reg)}; @CALL@ guest_call(c, t_); @GET@ }}"
         if m == "br":
@@ -634,6 +542,8 @@ class Fn:
             if to is None:
                 return f"{{ uint32_t t_ = (uint32_t){tgt}; @CALL@ guest_call(c, t_); return; }}"
             if to != "?":
+                if len(to) == 1 and to[0] not in self.where:
+                    return self.tail(to[0])
                 cases = " ".join(f"case {t:#x}u: {self.goto(t)}" for t in to)
                 return f"switch ((uint32_t){tgt} - guest_base) {{ {cases} default: guest_trap({i.address:#x}u); }}"
             return f"{{ t_br = (uint32_t){tgt} - guest_base; goto dispatch; }}"
@@ -642,13 +552,17 @@ class Fn:
 
         if m in ("dmb", "dsb", "isb"):
             return "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
+        if m in ("yield", "wfe", "wfi"):                             # someone waits for another thread
+            return "host_relax(1);"
         if m == "clrex":
             return "ex_a = 0;"
-        if m == "msr" and i.op_str.startswith("fpsr"):              # nobody reads the exceptions
+        if m == "msr" and i.op_str.startswith(("fpsr", "fpcr")):     # nobody reads the exceptions; tiny numbers are never flushed to zero
             return ";"
         if m == "mrs":
-            if i.op_str.endswith(("fpcr", "fpsr")):                  # round to nearest, no exceptions; changing them (msr) is not known
+            if i.op_str.endswith(("fpcr", "fpsr")):                  # round to nearest, no exceptions
                 return self.wr(i, o[0].reg, "0")
+            if i.op_str.endswith("dczid_el0"):                       # "dc zva" is not allowed
+                return self.wr(i, o[0].reg, "0x10")
             if i.op_str.endswith("ctr_el0"):                         # cache lines of 64 bytes
                 return self.wr(i, o[0].reg, "0x84448004u")
             if i.op_str.endswith("cntvct_el0"):                      # a clock, in nanoseconds
@@ -711,9 +625,9 @@ class Fn:
 
         if m == "movi" and o[0].vas == A.ARM64_VAS_2S and o[1].shift.type in (0, A.ARM64_SFT_LSL):
             # compilers load a scalar float constant this way; both lanes get the value
-            r, v = int(i.reg_name(o[0].reg)[1:]), o[1].imm << o[1].shift.value
-            self.fused.add(r)
-            self.written.add(("f", r))
+            r, v = int(NAME[o[0].reg][1:]), o[1].imm << o[1].shift.value
+            self.used |= 1 << 32 + r
+            self.written |= 1 << 32 + r
             return f"f{r}.raw = {v | v << 32:#x}ull;@Z{r}d@"
         if m == "movi" and not o[0].vas:
             v = o[1].imm & (2**64 - 1)
@@ -727,11 +641,11 @@ class Fn:
                     self.fkind.setdefault(r, set()).add(128)
             if nw == 16:
                 return self.wr(i, o[0].reg, f"half_to_float((uint16_t)f{n}.q[0])")
-            self.written.add(("f", d))
+            self.written |= 1 << 32 + d
             return f"{{ uint32_t h_ = float_to_half({self.rd(i, o[1].reg)}); f{d}.q[0] = h_; f{d}.q[1] = 0; }}"
-        if any(x.type == OP_REG and (x.vas or i.reg_name(x.reg)[0] in "vbhq") for x in o) or m in VECTOR_ONLY or \
-                (m in ("add", "sub", "neg", "abs") and i.reg_name(o[0].reg)[0] == "d") or \
-                (m in ("scvtf", "ucvtf", "fcvtzs", "fcvtzu") and all(i.reg_name(x.reg)[0] in "sd" for x in o[:2])):
+        if any(x.type == OP_REG and (x.vas or NAME[x.reg][0] in "vbhq") for x in o) or m in VECTOR_ONLY or \
+                (m in ("add", "sub", "neg", "abs") and NAME[o[0].reg][0] == "d") or \
+                (m in ("scvtf", "ucvtf", *TOINT) and all(NAME[x.reg][0] in "sd" for x in o[:2])):
             return Vec(self, i, Unsupported).run()
         fpdst = n and o[0].type == OP_REG and self.reg(i, o[0].reg)[0] == "f"
         w = self.width(i) if n and o[0].type == OP_REG else 64
@@ -869,7 +783,7 @@ class Fn:
             return W(f"__builtin_{ROUND[m]}{sfx}({R(1)})")
         if m in FMINMAX:
             return W(f"{FMINMAX[m]}{sfx}({R(1)}, {R(2)})")
-        if m == "fccmp":
+        if m in ("fccmp", "fccmpe"):
             c = self.cond(i_cond(i))
             f = self.setf("fcmp", w, R(0), R(1))
             self.flag = None
@@ -877,10 +791,13 @@ class Fn:
         if m in ("adcs", "sbcs", "ngcs"):
             a, b = (V(1), V(2)) if m != "ngcs" else ("0", V(1))
             self.flag = None
+            self.used |= FLAGS
+            self.written |= FLAGS
             return (f"{{ {T} a_ = {a}, b_ = {'' if m == 'adcs' else '~'}{b}; uint32_t in_ = nzcv >> 1 & 1; "
                     f"nzcv = f_adc{w}(a_, b_, in_); {W('a_ + b_ + in_')} }}")
         if m in ("adc", "sbc", "ngc"):
             a, b = (V(1), V(2)) if m != "ngc" else ("0", V(1))
+            self.used |= FLAGS
             return W(f"{a} + {'' if m == 'adc' else '~'}{b} + (nzcv >> 1 & 1)")
         if m == "fcvt":
             return W(f"({'float' if w == 32 else 'double'}){R(1)}")
@@ -889,24 +806,23 @@ class Fn:
     # ---- registers across calls
     # Every function keeps its registers in C locals; the Ctx only carries what the ARM64 calling
     # convention passes: arguments, results and sp. x19-x28 and d8-d15 belong to whoever set them, so
-    # they never travel, and the rest is dead at a call. Code that breaks the convention (hand-written
-    # assembly, compiler-outlined fragments) needs its own handling.
+    # they never travel, and the rest is dead at a call. Code that breaks the convention (half of a function
+    # that was cut in two, hand-written assembly, fragments shared between functions) says so in self.rules.
     def sets_jump(self, i):
         return i.mnemonic == "bl" and self.lib.import_name(i.operands[0].imm) in SETJMP
 
     def setjmp(self, i):
         """Must happen in this very C function. What the guest expects to find again, x19 to x29, sp and
         d8 to d15, goes into its jmp_buf (256 bytes, enough), after what GCC needs for its own jump."""
-        self.kept = True
-        self.used.update({0, 31})
-        self.written.add(("x", 0))
+        self.used |= 1 | SP
+        self.written |= 1
         return ("{ volatile uint32_t jb_ = (uint32_t)x0; uint32_t j_ = jb_; @KEEP@ "
                 "if (__builtin_setjmp(PTR(void *, j_))) { j_ = jb_; x0 = ldu32(j_ + 32); } else x0 = 0; "
                 "j_ = jb_; @BACK@ c->x[0] = x0; }")
 
     def keep(self, used, back):
         out = []
-        for k, n in sorted(used):
+        for k, n in bits(used):
             if k == "x" and (19 <= n <= 29 or n == 31):
                 a = f"j_ + {40 + 8 * (n - 19 if n < 31 else 11)}"
                 out.append(f"x{n} = ldu64({a});" if back else f"stu64({a}, x{n});")
@@ -919,60 +835,59 @@ class Fn:
                     out.append(f"f{n} = ldf{z}({a});" if back else f"stf{z}({a}, f{n});")
         return " ".join(out)
 
-    def dirty_sets(self, writes, has_br):
-        """(per instruction, per loop header): ARGS written since entry or the last call, so not in the
+    def dirty_sets(self, everything):
+        """(per block, per loop's header): ARGS written since entry or the last call, so not in the
         Ctx yet; and those to store on the way into a loop. When every way back to a loop's header has
         gone through a call, only the way in carries unsaved values: storing them there, once, beats
         storing them at the call in every round."""
-        n = len(self.ins)
-        if has_br:                                                   # a jump table: anything may lead anywhere
-            return [set().union(*writes) & ARGS] * n, {}
-        at = {i.address: k for k, i in enumerate(self.ins)}
-        preds = [[] for _ in self.ins]
-        for k, i in enumerate(self.ins):
-            for t in self.targets(i):
-                preds[at[t]].append(k)
-            if i.mnemonic not in ENDS and k + 1 < n:
-                preds[k + 1].append(k)
-        succs = [[] for _ in self.ins]
-        for t, ps in enumerate(preds):
-            for p in ps:
-                succs[p].append(t)
-        calls = [i.mnemonic in ("bl", "blr") for i in self.ins]
-        heads = [t for t, ps in enumerate(preds) if any(p >= t for p in ps)]
+        first, ins, facts, change, calls = self.first, self.ins, self.facts, [], False
+        if self.anywhere:                                            # a jump table: anything may lead anywhere
+            return [everything & ARGS] * len(first), {}
+        for k, end in zip(first, first[1:] + [len(ins)]):
+            keep, w = -1, 0
+            for k in range(k, end):
+                if ins[k].way >= CALLS:
+                    keep, w, calls = 0, 0, True
+                else:
+                    w |= facts[k][1]
+            change.append((keep, w & ARGS))
+        heads = [t for t, ps in enumerate(self.before) if ps and max(ps) >= t] if calls else []
         cut = {}
         while True:
-            into, seen, work = [set() for _ in self.ins], {0}, [0]
-            after = lambda k: set() if calls[k] else into[k] | (writes[k] & ARGS)
+            into, seen, work = [0] * len(first), bytearray(len(first)), [0]
+            seen[0] = 1
             while work:
-                k = work.pop()
-                out = after(k)
-                for t in succs[k]:
-                    new = out - cut.get(t, set())
-                    if t not in seen or not new <= into[t]:
-                        seen.add(t)
+                b = work.pop()
+                out = into[b] & change[b][0] | change[b][1]
+                for t in self.after[b]:
+                    new = out & ~cut.get(t, 0)
+                    if not seen[t] or new & ~into[t]:
+                        seen[t] = 1
                         into[t] |= new
                         work.append(t)
             grew = False
             for t in heads:
-                back = set().union(*(after(p) for p in preds[t] if p >= t))
-                more = into[t] - back
+                back = 0
+                for p in self.before[t]:
+                    if p >= t:
+                        back |= into[p] & change[p][0] | change[p][1]
+                more = into[t] & ~back
                 if more:
-                    cut[t] = cut.get(t, set()) | more
+                    cut[t] = cut.get(t, 0) | more
                     grew = True
             if not grew:
-                return into, {self.ins[t].address: (r, lambda k, r=r: after(k) & r) for t, r in cut.items()}
+                return into, {first[t]: r for t, r in cut.items()}
 
-    def put(self, regs):
+    def put(self, mask):
         out = []
-        for k, n in sorted(regs):
-            out.append(f"c->x[{n}] = x{n};" if k == "x" else f"c->f[{n}]{self.fview(n)[1]} = f{n}{self.fview(n)[2]};")
+        for k, n in bits(mask):
+            out.append(f"c->x[{n}] = x{n};" if k == "x" else "c->nzcv = nzcv;" if k == "n" else f"c->f[{n}]{self.fview(n)[1]} = f{n}{self.fview(n)[2]};")
         return " ".join(out)
 
-    def get(self, regs):
+    def get(self, mask):
         out = []
-        for k, n in sorted(regs):
-            out.append(f"x{n} = c->x[{n}];" if k == "x" else f"f{n}{self.fview(n)[2]} = c->f[{n}]{self.fview(n)[1]};")
+        for k, n in bits(mask):
+            out.append(f"x{n} = c->x[{n}];" if k == "x" else "nzcv = c->nzcv;" if k == "n" else f"f{n}{self.fview(n)[2]} = c->f[{n}]{self.fview(n)[1]};")
         return " ".join(out)
 
     def fview(self, n):
@@ -982,65 +897,131 @@ class Fn:
             return ("float", ".s", "") if 32 in kinds else ("double", ".d", "")
         return ("freg", "", "") if 128 in kinds or not kinds else ("freg", ".raw", ".raw")
 
+    def say(self, i):
+        """(registers used, registers set, C, registers set only in part, views of the FP registers, last flag setter from
+        here on or 0 if it is still the same) for an instruction"""
+        kinds, self.fkind = self.fkind, {}
+        self.used = self.written = self.partial = 0
+        try:
+            t = f"guest_trap({i.address:#x}u);" if i.mnemonic == ".word" else self.one(i)
+        except Unsupported as e:                                     # matters only if the program gets there
+            why = str(e).replace("\\", "").replace('"', "'")
+            self.unknown.append(why)
+            self.fkind = kinds
+            return self.used, self.written, f'guest_stop("{i.address:#x}: {why}");', self.partial, (), self.flag if self.written & FLAGS else 0
+        flag = self.flag if self.written & FLAGS else 0
+        if i.way >= CALLS:
+            flag = None
+            self.written |= LR
+        e = self.used, self.written, t, self.partial, tuple(self.fkind.items()), flag
+        self.fkind = kinds
+        return e
+
     def emit(self):
-        starts = {self.va}
-        has_br = self.anywhere
-        for i in self.ins:
-            starts.update(self.targets(i))
-        text, writes = [], []
-        for i in self.ins:
-            if i.address in starts or has_br:
-                self.flag = None
-            self.written = set()
-            try:
-                text.append(f"guest_trap({i.address:#x}u);" if i.mnemonic == ".word" else self.one(i))
-            except Unsupported as e:                                 # matters only if the program gets there
-                why = str(e).replace("\\", "").replace('"', "'")
-                self.unknown.append(why)
-                text.append(f'guest_stop("{i.address:#x}: {why}");')
-            writes.append(self.written)
-            if i.mnemonic in ("bl", "blr"):
-                self.flag = None
-        if len(self.unknown) * 8 > len(self.ins):                    # hardly code
+        led, anywhere, rules, ins = self.led | {0}, self.anywhere, self.rules, self.ins
+        facts, everything, wrote, fkind, flag, n = [], 0, 0, self.fkind, None, len(ins)
+        self.facts = facts
+        for k, i in enumerate(ins):
+            if anywhere or k in led:
+                flag = None
+            said = i.said
+            e = said and (said.get(0) or said.get(flag))
+            if not e:
+                self.k, self.flag = k, flag
+                bad = len(self.unknown)
+                e = self.say(i)
+                if said is not None and len(self.unknown) == bad:    # the same word means the same elsewhere, if the flags come from the same
+                    said[flag if e[0] & FLAGS else 0] = e
+            if e[5] != 0:
+                flag = e[5]
+            for r, w in e[4]:
+                if r in fkind:
+                    fkind[r] |= w
+                else:
+                    fkind[r] = set(w)
+            if (i.way <= MAY_JUMP or i.way >= CALLS) and (k + 1 == n and self.loose or k + 1 < n and ins[k + 1].address != i.address + 4):
+                on = i.address + 4                                   # it goes on where another function starts, or never gets there
+                self.k = k
+                e = (*e[:2], e[2] + " " + (self.tail(on) if on == self.stop and i.way < CALLS and self.lib.in_code(on) else f"guest_trap({on:#x}u);"), *e[3:])
+            facts.append(e)
+            everything |= e[0] | e[1]
+            wrote |= e[1]
+        if len(self.unknown) * 8 > n:                                # hardly code
             raise Unsupported(self.unknown[0])
-        used = {("x", r) for r in self.used} | {("f", r) for r in self.fused}
-        sp = used & {("x", 31)}
-        dirty, enter = self.dirty_sets(writes, has_br)
-        body = []
-        for k, (i, t, d) in enumerate(zip(self.ins, text, dirty)):
-            if k and i.address in enter and self.ins[k - 1].mnemonic not in ENDS:
-                body.append("  " + self.put(enter[i.address][1](k - 1)))          # falling into a loop
-            t = re.sub(r"@INTO([0-9a-f]+)@", lambda m: self.put(enter[int(m[1], 16)][1](k)) if int(m[1], 16) in enter else "", t)
-            if i.address in starts or has_br:
+        for m in (rules.start, rules.end, *rules.to.values(), *rules.back.values()):
+            everything |= m
+            for kind, r in bits(m):
+                if kind == "f":                                      # all of it
+                    fkind.setdefault(r, set()).add(128)
+        self.wrote, used, sp = wrote, everything & ~FLAGS, everything & SP
+        into, enter = self.dirty_sets(wrote)
+        body, args, block = [], ARGS, 0
+        for k, i in enumerate(ins):
+            e = facts[k]
+            t = e[2]
+            if k in self.block:
+                b = self.block[k]
+                if k in enter and b and b - 1 in self.before[b]:
+                    body.append("  " + self.put(block & enter[k]))   # falling into a loop
+                block = into[b]
+            if k in led or anywhere:
                 body.append(f"L{i.address:x}:")
-            t = t.replace("@CALL@", self.put(d | sp)).replace("@RET@", self.put(d & RESULTS))
-            if "@KEEP@" in t:
-                body.append("  " + t.replace("@KEEP@", self.keep(used, False)).replace("@BACK@", self.keep(used, True)))
-                continue
-            body.append("  " + t.replace("@GET@", self.get(used & RESULTS)))
-        dec = ["uint32_t nzcv = 0, ga32 = 0, gb32 = 0; uint64_t ga64 = 0, gb64 = 0;",
+            d = block                                                # what the Ctx lacks before this, and after
+            block = 0 if i.way >= CALLS else block | e[1] & args
+            if "@" in t:
+                if "@INTO" in t:
+                    t = re.sub(r"@INTO([0-9a-f]+)@", lambda m: self.put(block & enter.get(self.where[int(m[1], 16)], 0)), t)
+                if "@CALL@" in t:
+                    t = t.replace("@CALL@", self.put(d | sp))
+                if rules.to:
+                    t = re.sub(r"@TO([0-9a-f]+)@", lambda m: self.put(rules.to[int(m[1], 16)] & ~d), t)
+                if rules.back:
+                    t = re.sub(r"@BACK([0-9a-f]+)@", lambda m: self.get(rules.back[int(m[1], 16)]), t)
+                if "@RET@" in t:
+                    t = t.replace("@RET@", self.put(d & RESULTS | rules.end))
+                if "@KEEP@" in t:
+                    body.append("  " + t.replace("@KEEP@", self.keep(used, False)).replace("@BACK@", self.keep(used, True)))
+                    continue
+                if "@GET@" in t:
+                    t = t.replace("@GET@", self.get(used & RESULTS))
+            body.append("  " + (self.views(t) if (e[0] | e[1]) >> 32 & 0xffffffff else t))
+        given = ARGS | SP | rules.start
+        dec = [f"uint32_t nzcv = {'c->nzcv' if given & FLAGS else 0}, ga32 = 0, gb32 = 0; uint64_t ga64 = 0, gb64 = 0;",
                "float fa32 = 0, fb32 = 0; double fa64 = 0, fb64 = 0;",
                "uint32_t ex_a = 0; uint64_t ex_v = 0; (void)ex_a; (void)ex_v;",
                "(void)nzcv; (void)ga32; (void)gb32; (void)ga64; (void)gb64; (void)fa32; (void)fb32; (void)fa64; (void)fb64;"]
-        for k, n in sorted(used):
-            given = (k, n) in ARGS | sp
+        for k, n in bits(used):
+            here = given >> (n if k == "x" else 32 + n) & 1
             if k == "x":
-                dec.append(f"uint64_t x{n} = {f'c->x[{n}]' if given else '0'};")
+                dec.append(f"uint64_t x{n} = {f'c->x[{n}]' if here else '0'};")
             else:
                 ty = self.fview(n)[0]
-                dec.append(f"{ty} f{n} = {f'c->f[{n}]' + {'float': '.s', 'double': '.d'}.get(ty, '') if given else '{0}' if ty == 'freg' else '0'};")
-        if has_br:
+                dec.append(f"{ty} f{n} = {f'c->f[{n}]' + {'float': '.s', 'double': '.d'}.get(ty, '') if here else '{0}' if ty == 'freg' else '0'};")
+        if anywhere:
             dec.append("uint32_t t_br;")
         out = [f"void fn_{self.va:x}(Ctx *c) {{ /* {self.lib.names.get(self.va, '')} */"]
         if self.lib.can_hook(self.va):                               # one byte tells most functions that nobody replaced them
             out.append(f"  if (__builtin_expect(guest_hooks[{(self.va >> 2) & 0xffff:#x}], 0) && guest_hooked(c, {self.va:#x}u)) return;")
-        out += ["  " + d for d in dec] + [self.views(b) for b in body]
-        out.append(f"  guest_trap({self.end:#x}u);")
-        if has_br:
+        out += ["  " + d for d in dec] + body
+        if ins[-1].mnemonic not in ENDS and not self.loose:
+            out.append(f"  guest_trap({self.end:#x}u);")
+        if anywhere:
             out += ["dispatch:", "  switch (t_br) {"]
-            out += [f"    case {i.address:#x}u: goto L{i.address:x};" for i in self.ins]
-            out += [f"    default: {self.put(dirty[0] | sp)} guest_call(c, guest_base + t_br); return;", "  }"]
+            out += [f"    case {i.address:#x}u: goto L{i.address:x};" for i in ins]
+            out += [f"    default: {self.put(everything)} guest_call(c, guest_base + t_br); return;", "  }"]
         return "\n".join(out + ["}", ""])
+
+    def info(self):
+        """(registers it expects at its start, what each thing it leads to can not count on, registers it reads after a
+        call that loses them, registers it saves, what it only jumps to); None if it keeps to the calling convention"""
+        if self.loose:
+            return (*self.needs(), self.ends)
+        if self.anywhere:
+            return None
+        start, to, back, own = self.needs()
+        if own or self.wrote & SP:                                   # a whole function with a frame: what it reads unset is junk that it does not use
+            start = 0
+        return (start & ~LR, to, back, own, self.ends) if start or back or not own and not self.wrote & SP else None
 
     def views(self, t):
         """fN.s / fN.d / fN.raw -> fN where the local is a plain float or double. Where it is a whole
@@ -1057,14 +1038,6 @@ class Fn:
         t = re.sub(r"\bf(\d+)\.raw = (\w+);", lambda m: m[0] if self.fview(int(m[1]))[0] == "freg" else
                    f"f{m[1]} = bits2f{min(self.fkind[int(m[1])])}((uint{min(self.fkind[int(m[1])])}_t){m[2]});", t)
         return re.sub(r"\bf(\d+)\.[sd]\b", sub, t)
-
-
-ENDS = ("b", "br", "ret", "udf", "brk", ".word")
-SETJMP = {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"}
-
-
-def is_branch(i):
-    return i.mnemonic in ("b", "cbz", "cbnz", "tbz", "tbnz") or i.mnemonic.startswith("b.")
 
 
 def i_cond(i):
@@ -1090,236 +1063,200 @@ def open_lib(paths, members):
     return Program(libs)
 
 
-def worker_start(path, member):
-    global W_LIB, W_MD
-    W_LIB, W_MD = open_lib(path, member), Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    W_MD.detail = True
+def worker_start(path, member, literals, refs):
+    global W_LIB
+    W_LIB = open_lib(path, member)
+    W_LIB.literals, W_LIB.refs = literals, refs
 
 
-def worker(jobs):
-    out = []
-    for va, size in jobs:
-        try:
-            f = Fn(W_LIB, W_MD, va, size)
-            text = f.emit()
-            out.append((va, text, f.calls, None, f.odd if f.anywhere else 0, f.unknown))
-        except Exception as e:                                       # not only Unsupported: data taken for code can say anything
-            why = (str(e) if isinstance(e, Unsupported) else f"{type(e).__name__} {e}").replace("\\", "").replace('"', "'")
-            out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False, []))
-    return out
+class Done:
+    """What a worker says about a function"""
+    __slots__ = "va size loose text calls why odd unknown info wrote spans long".split()
 
 
-def extent(lib, md, t, starts, funcs=None):
-    """Where code reached at t ends: hand-written assembly and shared tails are in no table."""
-    funcs = lib.funcs if funcs is None else funcs
-    k = bisect.bisect_right(starts, t) - 1
-    end = next((s["sh_addr"] + s["sh_size"] for s in lib.code if s["sh_addr"] <= t < s["sh_addr"] + s["sh_size"]), None)
-    if end is None:
-        return None
-    if k >= 0 and t < starts[k] + funcs.get(starts[k], 0):
-        return starts[k] + funcs[starts[k]] - t                  # inside a known function: to its end
-    if k + 1 < len(starts):
-        end = min(end, starts[k + 1])
-    far, va = t, t
-    while va < end:
-        if va in lib.literals and va != t:
-            if va > far:
-                break
-            va += 4
-            continue
-        i = next(md.disasm(lib.read(va, 4), va), None)
-        if i is None:
-            break
-        if is_branch(i) and t <= i.operands[-1].imm < end:
-            far = max(far, i.operands[-1].imm)
-        va += 4
-        if i.mnemonic in ENDS and va > far:
-            break
-    return va - t
+def one_function(va, size, loose=False, rules=None):
+    d = Done()
+    d.va, d.size, d.loose, d.calls, d.why, d.odd, d.unknown, d.info, d.wrote, d.spans, d.long = va, size, loose, (), None, 0, [], None, 0, [], 0
+    try:
+        f = Fn(W_LIB, va, size, loose, rules)
+        d.text = f.emit()
+        d.calls, d.odd, d.unknown, d.wrote, d.long = tuple(f.calls), f.odd if f.anywhere else 0, f.unknown, f.wrote & LOST, len(f.ins)
+        d.info, d.spans = None if rules else f.info(), f.spans() if loose else []
+    except Exception as e:                                           # not only Unsupported: data taken for code can say anything
+        d.why = (str(e) if isinstance(e, Unsupported) else f"{type(e).__name__} {e}").replace("\\", "").replace('"', "'")
+        d.text = f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {d.why}"); }}\n'
+    return d
 
 
-def ended(word):
-    """Whether code can not go on after this instruction: ret, br, b, udf, brk, or padding (nop)"""
-    return word & 0xfffffc1f in (0xd65f0000, 0xd61f0000) or word >> 26 == 5 or word >> 16 == 0 or word & 0xffe0001f == 0xd4200000 or word in (0xd503201f, 0xd65f0bff)
+def begins(lib, t, sure=()):
+    """Whether t looks like the start of a function: after the end of another"""
+    if t in lib.funcs or t in sure or t in (a for a, _ in lib.ranges) or t - 4 in lib.literals:
+        return True
+    w = int.from_bytes(lib.read(t - 4, 4), "little")
+    if w >> 26 == 0x25:                                              # a call that never returns can end one without a ret
+        v = w & 0x3ffffff
+        return lib.import_name(t - 4 + ((v - ((v & 1 << 25) << 1)) << 2)) in NEVER_BACK
+    return ended(w)
 
 
-def saves(word):
-    """Whether this is how functions usually begin: stp ..., [sp, #-n]! or sub sp, sp, #n"""
-    return word & 0xffc003e0 == 0xa98003e0 or word & 0xffc003ff == 0xd10003ff
-
-
-def by_number(lib):
-    """Places of the game that the mod names by their distance from its start, as numbers in its code and
-    data: it calls and replaces functions that way, and nothing else says that they are functions."""
-    mods, games = [l for l in lib.libs if HOOKERS & l.exports.keys()], [l for l in lib.libs if l.hookable]
-    if not mods or not games:
-        return set()
-    game, found = max(games, key=lambda l: l.image_end - l.at), set()
-    for mod in mods:
-        for s in mod.code:
-            const, far = {}, {}                                      # register -> a number; -> how far from some address
-            for (w,) in struct.iter_unpack("<I", s.data()[:s["sh_size"] & ~3]):
-                kind, rd, rn = w & 0x7f800000, w & 31, w >> 5 & 31
-                if kind == 0x52800000:                               # movz
-                    v = const[rd] = (w >> 5 & 0xffff) << 16 * (w >> 21 & 3)
-                elif kind == 0x72800000 and rd in const:             # movk
-                    sh = 16 * (w >> 21 & 3)
-                    v = const[rd] = const[rd] & ~(0xffff << sh) | (w >> 5 & 0xffff) << sh
-                elif kind == 0x11000000:                             # add, in one or two steps
-                    v = (w >> 10 & 0xfff) << 12 * (w >> 22 & 1)
-                    if rn in const:
-                        found.add(const[rn] + v)
-                    v = far[rd] = v + (0 if w >> 22 & 1 else far.get(rn, 0))
-                else:
-                    if w & 0xfffffc1f == 0xd65f0000:
-                        const, far = {}, {}
-                    continue
-                found.add(v)
-        for v, _, _, flags, d in mod.segs:
-            if not flags & 1:
-                found.update(x for (x,) in struct.iter_unpack("<I", d[:len(d) & ~3]))
-    return {game.at + v for v in found if v & 3 == 0 and game.in_code(game.at + v)}
-
-
-def beside_code(lib):
-    """What the code itself says: {address of code that it takes: whether by adrp and add, which is only done for
-    functions}, and the words that it reads as data"""
-    taken, words = {}, set()
-    for s in lib.code:
-        at, page = s["sh_addr"] - 4, {}
-        for (w,) in struct.iter_unpack("<I", s.data()[:s["sh_size"] & ~3]):
+def sweep(at, end):
+    """The functions in a stretch of code that nothing leads to"""
+    out, word = [], lambda t: int.from_bytes(W_LIB.read(t, 4), "little")
+    while at < end:
+        w = word(at)
+        if w == NOP or w >> 16 == 0 or at in W_LIB.literals and not saves(w) or not (begins(W_LIB, at) or saves(w)):       # padding, data
             at += 4
-            top = w >> 24
-            if top & 0x1f == 0x10:                                   # adr, adrp
-                v = (w >> 5 & 0x7ffff) << 2 | w >> 29 & 3
-                v -= (v & 1 << 20) << 1
-                if w >> 31:
-                    page[w & 31] = (at & ~4095) + (v << 12)
-                else:
-                    taken.setdefault(at + v, False)
-            elif w >> 22 == 0x244:                                   # add x, x, #n
-                if w >> 5 & 31 in page:
-                    taken[page[w >> 5 & 31] + (w >> 10 & 0xfff)] = True
-            elif top & 0x3b == 0x18 and w >> 30 != 3:                # ldr from beside the code
-                v = w >> 5 & 0x7ffff
-                v = at + ((v - ((v & 1 << 18) << 1)) << 2)
-                n = 4 << (w >> 30) if top & 4 else 8 if w >> 30 == 1 else 4
-                words.update(range(v, v + n, 4))
-            elif w & 0xfffffc1f == 0xd65f0000:
-                page = {}
-    return {t: sure for t, sure in taken.items() if t & 3 == 0 and lib.in_code(t) and t not in words}, words
-
-
-def gaps(lib, md, funcs):
-    """Functions in the stretches of code that belong to none of the known ones: {start: size}"""
-    out, known = {}, sorted(funcs.items())
-    for s in lib.code:
-        at, stop = s["sh_addr"], s["sh_addr"] + s["sh_size"]
-        k = bisect.bisect_left(known, (at, 0))
-        while at < stop:
-            end = min(known[k][0], stop) if k < len(known) else stop
-            while at < end:
-                w = int.from_bytes(lib.read(at, 4), "little") if at + 4 <= end else 0
-                if w == 0xd503201f or w >> 16 == 0 or at in lib.literals and not saves(w):   # padding, data
-                    at += 4
-                    continue
-                size = min(extent(lib, md, at, [end], {}), end - at)
-                if not size:                                         # not an instruction
-                    at += 4
-                    continue
-                first = at
-                words = struct.unpack(f"<{size // 4}I", lib.read(at, size // 4 * 4))
-                last = words[0]                                      # before any padding
-                for n in range(1, len(words)):                       # a call that never returns can end a function without a ret
-                    w = words[n]
-                    if w == 0xd503201f or at + 4 * n in lib.literals and not saves(w):
-                        continue
-                    if (last >> 26 == 0x25 or ended(last)) and (saves(w) or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0 or at + 4 * n - 4 in lib.literals):
-                        t = at + 4 * n                               # to its own end: the rest may be many functions
-                        out[t] = min(extent(lib, md, t, [end], {}) or 4, size - 4 * n)
-                        if first == at:
-                            first = t
-                    last = w
-                if last >> 26 == 0x25 or ended(last):                # code that runs into something else is data
-                    out[at] = first - at if first > at and size > 16384 else size
-                at += size
-            if k < len(known):
-                at = max(at, sum(known[k]))
-                k += 1
+            continue
+        d = one_function(at, end - at, True)
+        if d.why or d.unknown or d.long > 50000 or not all(W_LIB.in_code(t) and t & 3 == 0 for t in d.calls):       # hardly code
+            at += 4
+            continue
+        if d.odd and len(d.text) > 400000:                           # a jump to anywhere in it: hours for the compiler
+            d.why, d.calls, d.odd = "a long one with a jump not recognised", (), 0
+            d.text = f'void fn_{at:x}(Ctx *c) {{ (void)c; guest_stop("{at:#x}: a jump not recognised"); }}\n'
+        out.append(d)
+        at = d.spans[0][1]
     return out
+
+
+def worker(job):
+    kind, what = job
+    return sweep(*what) if kind == "sweep" else [one_function(*x) for x in what]
+
+
+def expectations(info, calls, wrote):
+    """The rules for each piece of code that leaves the calling convention, and for those that lead to it"""
+    users, need = collections.defaultdict(set), {f: i[0] for f, i in info.items() if i[0]}
+    for f, ts in calls.items():
+        for t in ts:
+            if t in info:
+                users[t].add(f)
+    work = list(need)
+    while work:                                                      # what one passes on without looking at, it needs too
+        g = work.pop()
+        for f in users[g]:
+            if f in info and (g in info[f][4] or not info[f][3]):    # but a function that saves registers calls others by the rules
+                m = need[g] & info[f][1].get(g, 0) & ~info[f][3] & ~(0 if g in info[f][4] else LR)
+                if m & ~need.get(f, 0):
+                    need[f] = need.get(f, 0) | m
+                    work.append(f)
+
+    def sets(g, seen):
+        m = wrote.get(g, 0)
+        for h in calls.get(g, ()):
+            if h in info and h not in seen:
+                seen.add(h)
+                m |= sets(h, seen)
+        return m
+    give, take = collections.defaultdict(int), collections.defaultdict(dict)
+    work = [(f, g, m) for f, i in info.items() for g, m in i[2].items()]
+    while work:                                                      # f reads m after calling g
+        f, g, m = work.pop()
+        m &= sets(g, {g}) if g in info and not info[g][3] else 0     # one with a frame gives back what the rules say, if it comes back
+        if m & ~take[f].get(g, 0):
+            take[f][g] = take[f].get(g, 0) | m
+            give[g] |= m
+            work += [(g, h, m) for h in calls[g] if h in info]
+    rules = {}
+    for f in {*need, *give, *take} | {f for g in need for f in users[g]}:
+        jumps = info[f][4] if f in info else calls[f]
+        rules[f] = Odd(need.get(f, 0), give.get(f, 0), {t: need[t] for t in calls[f] if t in need}, {g: m for g, m in take.get(f, {}).items() if m and g not in jumps})
+    return {f: r for f, r in rules.items() if r.start or r.end or r.to or r.back}
 
 
 def translate(a):
     t0, lib = time.time(), open_lib(a.lib, a.member)
     whole = not a.o.endswith(".c")
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    md.detail = True
-    done, errs, guessed, wild, swept, sizes, partly = {}, collections.Counter(), 0, [], None, {}, {}
-    pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
-    named, taken, lib.literals = by_number(lib), *beside_code(lib)
-    starts = sorted(lib.funcs)
-    word = lambda t: int.from_bytes(lib.read(t, 4), "little")
+    named = by_number(lib)
+    taken, lib.literals, lib.refs, sure, maybe = beside_code(lib)
+    known, sure, maybe = sorted(lib.funcs), {t for t in sure if lib.in_code(t)} - lib.plt.keys(), maybe - lib.plt.keys()
 
     def inside(t):
         """Whether t is in a known function, past its start"""
-        k = bisect.bisect_right(starts, t) - 1
-        return k >= 0 and starts[k] < t < starts[k] + lib.funcs[starts[k]]
+        k = bisect.bisect_right(known, t) - 1
+        return k >= 0 and known[k] < t < known[k] + lib.funcs[known[k]]
 
-    def begins(t):
-        """Whether t looks like the start of a function: after the end of another and, if tables say it is inside one, saving registers"""
-        after = t - 4 < lib.at_least(t) or t - 4 in lib.literals or ended(word(t - 4))
-        return t in lib.funcs or (after and saves(word(t)) if inside(t) else after or saves(word(t)))
-    known = named & set(starts)
-    new = {t for t in named - known - pointers if begins(t)} | {t for t, sure in taken.items() if t not in pointers and t not in lib.funcs and (begins(t) or sure and not inside(t))}
-    pointers |= new
-    # Data taken for code can call the middle of a function, whose jumps back would then ask for more and
-    # more of its middle: what such code wants must look like a function
-    doubtful, middle = set(), set()
-    todo = dict(lib.funcs)
-    pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member)) if whole else None
+    def starts(t):
+        """The same as begins(), but if the tables say that it is inside a function it must also save registers"""
+        s = saves(int.from_bytes(lib.read(t, 4), "little"))
+        return begins(lib, t, sure) and (s or not inside(t) or t in sure) or s and not inside(t)
+    pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
+    new = {t for t in named if t not in lib.funcs and t not in pointers and starts(t)}
+    new |= {t for t, for_sure in taken.items() if t not in pointers and t not in lib.funcs and (starts(t) or for_sure and not inside(t))}
+    fences = sorted({*known, *(t for t in sure if not inside(t)), *(t for t in maybe | pointers if lib.in_code(t) and not inside(t) and begins(lib, t))})
+
+    def room(t):
+        """How far code that starts at t could go: to the end of the function it is in, or to where another starts"""
+        k = bisect.bisect_right(known, t) - 1
+        if k >= 0 and t < known[k] + lib.funcs[known[k]]:
+            return known[k] + lib.funcs[known[k]] - t
+        k = bisect.bisect_right(fences, t)
+        return min(lib.stretch(t)[1], fences[k] if k < len(fences) else 1 << 62) - t
+
+    done, errs, wild, partly, info, calls, wrote, jobs = {}, collections.Counter(), {}, {}, {}, {}, {}, {}
+    spans, swept, doubtful, middle, guessed = [], None, set(), set(), 0
+    pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member, lib.literals, lib.refs)) if whole else None
     if not whole:
-        worker_start(a.lib, a.member)
-    while todo:
-        jobs, wanted = sorted(todo.items()), set()
-        chunks = [jobs[k:k + 200] for k in range(0, len(jobs), 200)]
-        for n, res in enumerate(pool.imap_unordered(worker, chunks) if pool else map(worker, chunks)):
-            for va, text, calls, why, any_, unknown in res:
-                if unknown:
-                    partly[va] = unknown[0]
-                if any_ and va in doubtful and len(text) > 400000:   # a jump to anywhere in it: hours for the compiler
-                    text, calls, why, any_ = f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{va:#x}: a jump not recognised"); }}\n', set(), "a long one with a jump not recognised", 0
-                done[va] = text
-                if va in doubtful:
-                    middle |= {t for t in calls if lib.in_code(t) and not begins(t)}
-                    calls = calls - middle
-                wanted |= calls
-                if any_:
-                    wild.append((va, any_[0]))
-                if why:
-                    errs[va] = why
+        worker_start(a.lib, a.member, lib.literals, lib.refs)
+
+    def run(todo):
+        for n, res in enumerate(pool.imap_unordered(worker, todo) if pool else map(worker, todo)):
+            for d in res:
+                yield d
             if whole and sys.stderr.isatty():
                 print(f"\r{len(done)} functions, {time.time() - t0:.0f} s ", end="", file=sys.stderr, flush=True)
-        starts, todo = sorted(lib.funcs), {}
-        for t in sorted((wanted | pointers) - set(done)):
-            size = extent(lib, md, t, starts)
-            if size:
-                todo[t] = size
-            elif t in wanted:
+
+    def keep(d):
+        done[d.va] = d.text
+        if d.odd:
+            wild[d.va] = d.odd[0]
+        if d.unknown:
+            partly[d.va] = d.unknown[0]
+        if d.why:
+            errs[d.va] = d.why
+    cut = lambda v, n: [("each", v[k:k + n]) for k in range(0, len(v), n)]
+    todo = cut([(t, room(t), True) for t in sorted((sure | pointers | new) - set(known))], 40) + cut([(t, lib.funcs[t]) for t in known], 200)
+    while todo:
+        wanted = set()
+        for d in run(todo):
+            if d.va in done:
+                continue
+            keep(d)
+            calls[d.va], wrote[d.va], jobs[d.va] = d.calls, d.wrote, (d.va, d.size, d.loose)
+            if d.info:
+                info[d.va] = d.info
+            spans += d.spans
+            if swept is not None:                                    # data taken for code can call the middle of a function
+                swept += 1
+                doubtful.add(d.va)
+                middle |= {t for t in d.calls if t not in done and lib.in_code(t) and not begins(lib, t, sure)}
+            wanted.update(d.calls)
+        todo = []
+        for t in sorted(wanted - set(done) - middle):
+            if lib.in_code(t):
+                todo.append((t, room(t), True))
+            else:
                 errs[t] = "a call outside the code"
                 done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: not code"); }}\n'
-        guessed += len(todo)
-        doubtful |= {t for t in todo if t in new or inside(t)}
-        sizes.update(todo)
-        if not todo and swept is None and named:                     # what the mod could still ask for in some other way
-            todo = {t: n for t, n in gaps(lib, md, {**lib.funcs, **sizes}).items() if t not in done and lib.can_hook(t)}
-            swept = len(todo)
-            doubtful |= set(todo)
-        for t in [t for t in todo if t in doubtful and todo[t] > 65536]:
-            errs[t] = "too long to be a function"
-            done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: too long to be a function"); }}\n'
-            del todo[t]
+        guessed, todo = guessed + len(todo), cut(todo, 40)
+        if not todo and swept is None and (named or a.sweep):        # what the mod could still ask for in some other way
+            swept, at = 0, 0
+            covered = sorted(spans + [(t, t + lib.funcs[t]) for t in known])
+            for lo, hi in sorted(lib.ranges):
+                at = max(at, lo)
+                for x, y in covered[bisect.bisect_left(covered, (lo, 0)):] + [(hi, hi)]:
+                    if x >= hi:
+                        x = y = hi
+                    if x > at:
+                        todo.append(("sweep", (at, x)))
+                    at = max(at, y)
+                    if x == hi:
+                        break
     for t in sorted(middle - set(done)):
         done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: the middle of a function"); }}\n'
+    rules = {f: r for f, r in expectations(info, calls, wrote).items() if f not in errs}
+    for d in run(cut([(*jobs[f], r) for f, r in sorted(rules.items())], 20)):
+        keep(d)
     if pool:
         pool.close()
     img = bytearray(max(v + fs for v, fs, _, _, _ in lib.segs))
@@ -1365,16 +1302,18 @@ def translate(a):
         with open(a.o, "w") as o:
             o.write(head + "\n" + protos + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
         where = a.o
-    print(f"{len(order)} functions ({guessed} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
+    print(f"{len(order)} functions ({len(jobs) - len(known) - (swept or 0)} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
     print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {len(wild)} functions with an unrecognised jump, "
           f"{sum(map(len, done.values())) / 2**20:.1f} MiB of C, {time.time() - t0:.0f} s")
     if named:
-        print(f"the mod names {len(named)} places of the game: {len(known)} known functions, {len((named - known) & set(done))} new ones; {swept} more functions in code that nothing names")
+        print(f"the mod names {len(named)} places of the game: {len(named & lib.funcs.keys())} known functions, {len(named & done.keys() - lib.funcs.keys())} new ones; {swept} more functions in code that nothing names")
+    if rules:
+        print(f"{sum(1 for r in rules.values() if r.start or r.end)} pieces of code that expect more than a call passes, and {sum(1 for r in rules.values() if not r.start and not r.end)} that lead to them")
     shapes = collections.defaultdict(list)
-    for va, why in wild:
-        shapes[re.sub(r"0x[0-9a-f]+|\b\d+\b", "N", why)].append((va, why))
-    for s in sorted(shapes.values(), key=len, reverse=True)[:6] if whole else ():
-        print(f"  jump, {len(s)} like {s[0][0]:#x}: {s[0][1]}")
+    for va, (why, near) in sorted(wild.items()):
+        shapes[re.sub(r"0x[0-9a-f]+|\b\d+\b", "N", why)].append((va, near))
+    for why, s in sorted(shapes.items(), key=lambda x: len(x[1]), reverse=True)[:6] if whole else ():
+        print(f"  jump, {len(s)} like {s[0][0]:#x}: {why} | {s[0][1]}")
     if lib.odd_relocs:
         print("relocation types not handled:", dict(lib.odd_relocs))
     for va, why in sorted(errs.items())[:a.top if whole else None]:
@@ -1387,8 +1326,8 @@ def translate(a):
 
 def coverage(a, lib=None):
     lib = lib or Lib(a.lib)
-    fast, slow = Cs(CS_ARCH_ARM64, CS_MODE_ARM), Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    fast.skipdata = slow.detail = True
+    fast = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    fast.skipdata = True
     shapes, number = {}, re.compile(r"(?<=[ #\[{-])(0x[0-9a-f]+|\d+)|(?<=[ \[{][xwsdqbhv])\d+")
 
     def ok(va, m, ops, word):
@@ -1396,10 +1335,11 @@ def coverage(a, lib=None):
         key = m, number.sub("0", " " + ops)
         if key not in shapes:
             shapes[key] = False
-            for i in slow.disasm(word, va):
+            i = decode(int.from_bytes(word, "little"), va)
+            if i:
                 f = Fn.__new__(Fn)
-                f.lib, f.va, f.end, f.ins, f.flag = lib, va, va + 4, [i], None
-                f.used, f.fused, f.written, f.fkind, f.calls, f.jumps = set(), set(), set(), {}, set(), {va: None}
+                f.lib, f.va, f.ins, f.where, f.flag, f.rules, f.k = lib, va, [i], {va: 0}, None, Odd(), 0
+                f.used, f.written, f.partial, f.fkind, f.calls, f.ends, f.leaves, f.jumps = 0, 0, 0, {}, set(), set(), {}, {va: None}
                 try:
                     f.one(i)
                     shapes[key] = True
@@ -1474,7 +1414,8 @@ def main():
     q = sp.add_parser("translate"); q.add_argument("lib", help="an APK or a library; several, separated by commas, are linked together"); q.add_argument("-o", required=True)
     q.add_argument("--member", default="libc++_shared.so,libPVZ2.so,libRFLib.so,libNimble.so", help="which libraries of an APK")
     q.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1)); q.add_argument("--part", type=int, default=64, help="KiB of the original's code per file")
-    q.add_argument("--top", type=int, default=40); q.add_argument("--strict", action="store_true", help="fail if anything is left as a stub"); q.set_defaults(f=translate)
+    q.add_argument("--top", type=int, default=40); q.add_argument("--strict", action="store_true", help="fail if anything is left as a stub")
+    q.add_argument("--sweep", action="store_true", help="also translate code that nothing leads to, as when there is a mod"); q.set_defaults(f=translate)
     q = sp.add_parser("coverage"); q.add_argument("lib"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=coverage)
     q = sp.add_parser("apk"); q.add_argument("apk"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=apk)
     q = sp.add_parser("imports"); q.add_argument("apk"); q.add_argument("--member", default="libPVZ2.so,libRFLib.so,libc++_shared.so,libNimble.so"); q.set_defaults(f=imports)

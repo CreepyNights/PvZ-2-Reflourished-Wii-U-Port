@@ -2,6 +2,7 @@
  * written on the screen and in pvz2.txt. Until there are graphics, the screen only shows that text. */
 #include "game.h"
 #include "host.h"
+#include "sound.h"
 #include <coreinit/exception.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
@@ -50,9 +51,13 @@ static void screen(void) {
     WHBLogConsoleDraw();
 }
 static void missing(const char *name) { say("not provided: %s", name); }
+static void state_of_things(void) {
+    struct mallinfo a = mallinfo();
+    say("%u MiB in use, %u frames, %u MiB read from files in %u times and %u ms", (unsigned)a.uordblks >> 20, game_frames(), (unsigned)(host_read >> 20), (unsigned)host_reads, (unsigned)(host_read_time / 1000000));
+}
 
 /* ---- crashes: the callback only takes notes and sets the broken thread aside; a thread of its own writes them */
-static struct { const char *what; uint32_t pc, lr, sp, at; } crash;
+static struct { const char *what; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
 static void halted(void) {
@@ -62,14 +67,17 @@ static void halted(void) {
 static int report(int n, void *p) {
     (void)n; (void)p;
     say("crash: %s at %#x (from %#x), address %#x", crash.what, (unsigned)crash.pc, (unsigned)crash.lr, (unsigned)crash.at);
-    guest_where(crash.pc, 0);
-    guest_where(crash.lr, crash.sp);
+    guest_where(crash.pc, 0, 1);
+    guest_where(crash.lr, crash.sp, 24);
+    for (const uint32_t *r = crash.r; r < crash.r + 32; r += 8) say("  r%d: %08x %08x %08x %08x %08x %08x %08x %08x", (int)(r - crash.r), (unsigned)r[0], (unsigned)r[1], (unsigned)r[2], (unsigned)r[3], (unsigned)r[4], (unsigned)r[5], (unsigned)r[6], (unsigned)r[7]);
+    guest_asked(threads_block(crash.sp), 15);
+    state_of_things();
     say("the game has stopped: press HOME to leave");
     return 0;
 }
 static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
-        crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar;
+        crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
         OSResumeThread(&reporter);
     }
@@ -87,12 +95,22 @@ static void watch(void) {
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ALIGNMENT, crash_align);
 }
 
+/* Android's games wait here for the screen: 60 frames a second at most, which leaves time for the other threads */
+static void show(void) {
+    static OSTime next;
+    OSTime now = OSGetTime(), one = OSMillisecondsToTicks(1000) / 60;
+    if (next > now && next - now <= one) OSSleepTicks(next - now);
+    else next = now;
+    next += one;
+}
+
 static volatile int state;                                       /* 1 started, 2 could not */
 static int starting(int n, void *p) {
-    static const GameHost host = { .width = 1280, .height = 720 };
+    static const GameHost host = { .width = 1280, .height = 720, .show = show };
     (void)n; (void)p;
     state = game_start(&host) ? 1 : 2;
     say(state == 1 ? "the game has started" : "the game could not start");
+    state_of_things();
     if (state == 1) guest_missing(missing);
     return 0;
 }
@@ -130,25 +148,33 @@ int main(void) {
     host_say = line;
     host_halt = halted;
     watch();
+    sound_start();
     static OSThread th;
     uint32_t size = 8u << 20;                                    /* recompiled code uses more stack than the original */
     void *stack = memalign(16, size);
     int ok = stack && writes && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
     if (ok) OSResumeThread(&th);
     OSTime since = OSGetTime();
-    unsigned before = 0;
+    unsigned before = 0, next = 0;
     int told = 0;
     while (WHBProcIsRunning()) {
         input();
         screen();
         unsigned f = game_frames();
         int ms = (int)OSTicksToMilliseconds(OSGetTime() - since);
-        if (f != before) { if (!before) say("frames are being made"); before = f; since = OSGetTime(); told = 0; }
-        else if (ok && !told && ms > 30000) { told = 1; say("nothing new for 30 seconds; the threads:"); threads_report(say); }
+        if (f != before) {
+            if (!before || f >= next) { say("%u frames made", f); state_of_things(); next = f * 4; }
+            before = f; since = OSGetTime(); told = 0;
+        } else if (ok && ms > 30000 * (told + 1) && told < 10) {
+            say("no new frame for %d seconds", 30 * ++told);
+            state_of_things();
+            if (told == 1 || told == 4 || told == 10) threads_report(say);
+        }
         OSSleepTicks(OSMillisecondsToTicks(16));
     }
     game_stop();
     for (int k = 0; k < 100 && state == 1 && !game_stopped(); k++) OSSleepTicks(OSMillisecondsToTicks(20));
+    sound_end();
     if (card) WHBUnmountSdCard();
     WHBLogConsoleFree();
     WHBProcShutdown();

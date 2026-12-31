@@ -8,7 +8,7 @@ It can be stopped and started again: what is already compiled is kept in out/pvz
 import argparse, concurrent.futures as cf, glob, hashlib, os, re, subprocess, sys, threading, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "gl_none"]
+RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "gl_none", "sound"]
 FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
 LIMIT = 50 << 20                                                     # of the 64 MiB that Aroma sets (MochaPayload, max_codesize)
 unix = lambda p: p.replace("\\", "/")                                # what every tool of devkitPro takes, on Windows too

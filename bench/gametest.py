@@ -6,7 +6,7 @@ from libctest import ROOT, RUNTIME, sh
 W = os.path.join(ROOT, "build", "game")
 FIRST = """game constructor 1|game OnLoad 2|mod constructor 0|nimble launch 0|ninth argument com.popcap.SexyAppFramework.AndroidNotification
 obb /sdcard/Android/obb/com.ea.game.pvz2_rfl/main.7.x.obb|started before {n}|starts {n}|name {name}|observer 0|will finish 0|did finish 0|running 1|foreground 0|surface 1|active 0
-textures 1 (drawing thread)|compiled 1 (drawing thread)|sound 12 (drawing thread)|interfaces 1 (drawing thread)|OpenGL ES 2.0|surface changed 12800720 (drawing thread)|screen 12800720 (drawing thread)
+textures 1 (drawing thread)|compiled 1 (drawing thread)|sound 0 (drawing thread)|interfaces 1 (drawing thread)|OpenGL ES 2.0|surface changed 12800720 (drawing thread)|screen 12800720 (drawing thread)
 view 1280 (drawing thread)|damage 50 (drawing thread)|first pump 0 (drawing thread)|callback 1 (drawing thread)|  about nimble.notification.componentIndependentSetupFinished|  with 0 (drawing thread)
 nimble resume 0 (drawing thread)|first draw 2 (drawing thread)|request sent 0 (drawing thread)|request failed 1 (drawing thread)|callback 77 (drawing thread)|  about news|  with 0 (drawing thread)
 touch 1: phase 0 at 100,200 from 100,200|touch 1: phase 1 at 110,210 from 100,200|touch 1: phase 3 at 120,220 from 110,210|key 4 1|key 4 0"""
@@ -28,7 +28,7 @@ def main():
         libs.append(f"{W}/{name}")
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", ",".join(libs), "-o", f"{W}/game_a64.c").strip())
     P = ["powerpc-linux-gnu-gcc", "-std=gnu11", "-O1", "-ffp-contract=off", "-DNO_ZLIB", f"-I{ROOT}/runtime"]
-    src = [f"{ROOT}/runtime/{n}.c" for n in RUNTIME + ["jni", "game", "gl_none"]] + [f"{ROOT}/bench/game_main.c", f"{W}/game_a64.c"]
+    src = [f"{ROOT}/runtime/{n}.c" for n in RUNTIME + ["jni", "game", "gl_none", "sound"]] + [f"{ROOT}/bench/game_main.c", f"{W}/game_a64.c"]
     obj = [f"{W}/{os.path.basename(s)}.o" for s in src]
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
         list(ex.map(lambda k: sh(*P, *(["-w"] if "a64" in k[0] else ["-Wall", "-Wextra", "-Wno-misleading-indentation"]), "-c", k[0], "-o", k[1]), zip(src, obj)))

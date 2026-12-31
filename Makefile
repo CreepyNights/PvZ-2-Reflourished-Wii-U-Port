@@ -11,7 +11,7 @@ build/libkernels.so: bench/kernels.c
 	@mkdir -p build
 	$(GUEST) $< -o $@
 
-build/kernels_a64.c: build/libkernels.so recomp/recomp.py recomp/neon.py
+build/kernels_a64.c: build/libkernels.so recomp/recomp.py recomp/flow.py recomp/neon.py
 	python3 recomp/recomp.py translate --strict $< -o $@
 
 RUNTIME := $(addprefix runtime/,guest.c imports.c libc_text.c libc_file.c libc_sys.c libz.c threads.c)
@@ -24,18 +24,19 @@ test: build/test-ppc
 count: build/test-ppc
 	./bench/count.sh
 
-build/libc/expected.txt: bench/libc_guest.c bench/libctest.py recomp/recomp.py recomp/neon.py
+build/libc/expected.txt: bench/libc_guest.c bench/libctest.py recomp/recomp.py recomp/flow.py recomp/neon.py
 	python3 bench/libctest.py
 
-build/game/game_a64.c: bench/game_guest.c bench/gametest.py recomp/recomp.py recomp/neon.py $(wildcard runtime/*)
+build/game/game_a64.c: bench/game_guest.c bench/gametest.py recomp/recomp.py recomp/flow.py recomp/neon.py $(wildcard runtime/*)
 	python3 bench/gametest.py
 
 wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c
 	docker run --rm -v $(CURDIR):/src -w /src $(IMAGE) make -C wiiu
 
-# every check: about two minutes on four cores
+# every check: about three minutes on four cores
 check: test
 	python3 bench/insn.py
+	python3 bench/blind.py
 	python3 bench/fuzz.py 100
 	python3 bench/realworld.py
 	python3 bench/libctest.py

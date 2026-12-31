@@ -145,7 +145,10 @@ static uint32_t items(Ctx *c, uint32_t *size) {
     *size = X(1);
     return (uint32_t)t;
 }
-I(fread) { uint32_t z, n = items(c, &z); FILE *f = file(X(3)); RET(n ? fread(P(0), 1, n, f) / z : 0); if (ferror(f)) host_errno(errno); }
+uint64_t host_read, host_read_time;                              /* bytes, nanoseconds and how many times: only for reports */
+uint32_t host_reads;
+static void took(uint64_t since, uint32_t n) { host_read_time += guest_ticks() - since; host_read += n; host_reads++; }
+I(fread) { uint32_t z, n = items(c, &z); FILE *f = file(X(3)); uint64_t t = guest_ticks(); n = n ? (uint32_t)fread(P(0), 1, n, f) : 0; took(t, n); RET(n / z); if (ferror(f)) host_errno(errno); }
 I(fwrite) { uint32_t z, n = items(c, &z); FILE *f = file(X(3)); RET(n ? fwrite(P(0), 1, n, f) / z : 0); if (ferror(f)) host_errno(errno); }
 I(fseek) { DONE(fseek(file(X(0)), (long)(int64_t)c->x[1], (int)X(2))); }
 I(ftell) { DONE((int)ftell(file(X(0)))); }
@@ -194,7 +197,7 @@ I(open) {
 }
 I(close) { DONE(close((int)X(0))); }
 static uint32_t count(uint64_t n) { return n > 0x7ffff000 ? 0x7ffff000 : (uint32_t)n; }
-I(read) { DONE((int)read((int)X(0), P(1), count(c->x[2]))); }
+I(read) { uint64_t t = guest_ticks(); int n = (int)read((int)X(0), P(1), count(c->x[2])); took(t, n > 0 ? (uint32_t)n : 0); DONE(n); }
 I(write) { DONE((int)write((int)X(0), P(1), count(c->x[2]))); }
 I(lseek) { DONE((int)lseek((int)X(0), (off_t)(int64_t)c->x[1], (int)X(2))); }
 I(fsync) { DONE(fsync((int)X(0))); }

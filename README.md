@@ -3,8 +3,8 @@
 Recompilador estático de librerías Android ARM64 a Wii U, pensado como base para ejecutar en la
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
-**Estado: prueba de concepto.** Traduce librerías ARM64 completas, con vectores y atómicos, y produce una app de prueba de
-rendimiento. Todavía no carga ningún juego.
+**Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título en una Wii U. Arranca, el mod lo
+modifica y empieza a cargar sus datos, pero todavía no tiene imagen ni se puede jugar.
 
 ## Por qué hace falta
 
@@ -18,6 +18,7 @@ cada instrucción se traduce antes, en el PC, y cada acceso a memoria invierte e
     python3 recomp/recomp.py apk juego.apk     # analiza tu APK; no lo modifica
     python3 recomp/recomp.py imports juego.apk # lo que el juego pide a Android y aún falta
     python3 recomp/recomp.py translate juego.apk -o out/pvz2
+    python3 recomp/shaders.py juego.apk H:/pvz2   # out/shaders.txt: con qué dibuja el juego
     make test                                  # compara nativo y recompilado en PowerPC (QEMU)
     make wiiu                                  # build/a64bench.wuhb, a64libc.wuhb y a64game.wuhb (necesita Docker)
 
@@ -65,7 +66,11 @@ resultado contiene código del juego: es para tu consola, no para compartir.
   102 líneas que escribe son iguales. También comprueba que una librería pueda sustituir una función de otra.
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
-- `python3 bench/insn.py` compara 1501 formas de instrucción, una a una, con un ARM64 emulado.
+- `python3 bench/insn.py` compara 1869 formas de instrucción, una a una, con un ARM64 emulado.
+- `python3 bench/blind.py` traduce una librería sin nombres ni tablas que digan dónde empieza cada función, con siete
+  casos difíciles, como lo están el motor de sonido y los saltos disfrazados del mod. SQLite, Lua, Opus, Vorbis, Box2D
+  y game-music-emu, compilados con GCC 4.9 y traducidos así, dan el mismo resultado que en ARM64 con `-O2`, `-O3` y `-Os`.
+- En Cemu, un juego de mentira toca una onda por OpenSL ES: en 6 segundos grabados no falta ni sobra una muestra.
 - Un programa de 11 librerías del tamaño del juego (OpenCV, FreeType y otras: 454 MiB de C) se compila con
   `build.py` en unos 20 minutos con 4 núcleos. Son 111 MiB de código, en un `.wuhb` de 72 MiB. En Cemu
   arranca y FreeType, al final del todo, dibuja las mismas 584 letras que en el PC, pero solo con
@@ -95,16 +100,14 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Seguir el arranque en la consola: instalado como título, el juego se inicia, el mod lo modifica y empieza a abrir
-   sus datos (`.obb`). `pvz2.txt`, en la SD, dice hasta dónde llega. Todavía no hay imagen.
-2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
-3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
-4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp` y Java (JNI). Los
-   gráficos (`gl_none.c`) no dibujan y el sonido dice que no existe. La red y los procesos dan error.
-5. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas.
-6. Audio (OpenSL ES sobre AX), teclado y botones del GamePad (el táctil y B ya llegan al juego).
-7. Probar los hooks del mod con el mod real: las funciones sustituidas funcionan en `bench/jnitest.py`.
-8. Excepciones de C++: buscan en la pila del ARM64, que el código traducido no guarda igual. Sin probar.
+1. Seguir el arranque en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega: lo último fue el motor de sonido.
+2. OpenGL ES 2 sobre GX2, con conversión de shaders y texturas. De momento `gl_none.c` no dibuja, pero anota en
+   `pvz2.txt` todo lo que el juego pide dibujar.
+3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).
+4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y
+   Java (JNI). La red y los procesos dan error.
+5. Teclado y botones del GamePad (el táctil y B ya llegan al juego).
+6. Excepciones de C++: buscan en la pila del ARM64, que el código traducido no guarda igual. Sin probar.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.

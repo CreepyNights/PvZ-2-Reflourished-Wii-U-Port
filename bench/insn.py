@@ -43,6 +43,19 @@ for a, b in (("16b", 8), ("8b", 8), ("8h", 16), ("4h", 16), ("4s", 32), ("2s", 3
             T.append(f"smov x1, v1.{s}[{top}]")
         if b < 32:
             T.append(f"smov w1, v1.{s}[1]")
+add("{o} v0.2d, v1.2d, v2.2d", o="uqadd sqadd uqsub sqsub"); add("{o} {r}0, {r}1, {r}2", o="uqadd sqadd uqsub sqsub", r="b h s d"); add("{o} {r}0, {r}1, {r}2", o="sqdmulh sqrdmulh", r="h s")
+add("{o} v0.4s, v1.4s, v2.4s; uqadd v0.4s, v0.4s, v0.4s", o="uqadd sqsub"); add("{o} {n}", o="sqxtn uqxtn sqxtun", n="b0,h1 h0,s1 s0,d1")
+add("{o} {n}", o="uqshrn uqrshrn sqshrn sqrshrn sqshrun sqrshrun", n="b0,h1,#3 h0,s1,#16 s0,d1,#1 s0,d1,#20 v0.2s,v1.2d,#1 v0.2s,v1.2d,#32")
+add("{o} d0, d1, #{n}", o="urshr srshr ursra srsra sli sri", n="1 33 63"); add("{o} s0, v1.4s", o="fmaxv fminv fmaxnmv fminnmv"); T.append("yield")
+add("{o} v0.{a}, v1.{a}, v2.{a}", o="srshl urshl sqshl uqshl sqrshl uqrshl", a=INT); add("{o} d0, d1, d2", o="srshl urshl"); add("{o} {r}0, {r}1, {r}2", o="sqshl uqshl sqrshl uqrshl", r="b h s d")
+add("{o} {r}, #{n}", o="sqshl uqshl sqshlu", r="v0.16b,v1.16b v0.4h,v1.4h v0.4s,v1.4s v0.2d,v1.2d b0,b1 d0,d1", n="0 1 7"); add("{o} v0.{a}, v1.{a}", o="sqabs sqneg suqadd usqadd", a=INT)
+add("{o} {r}0, {r}1", o="sqabs sqneg suqadd usqadd", r="b h s d"); add("cls v0.{a}, v1.{a}", a=NARROW); add("rbit v0.{a}, v1.{a}", a=BYTES); add("pmul v0.{a}, v1.{a}, v2.{a}", a=BYTES)
+add("{o} {r}", o="sqdmull sqdmlal sqdmlsl", r="v0.4s,v1.4h,v2.4h v0.2d,v1.2s,v2.2s v0.4s,v1.4h,v2.h[3] v0.2d,v1.2s,v2.s[3] s0,h1,h2 d0,s1,s2 s0,h1,v2.h[1] d0,s1,v2.s[1]")
+add("{o}2 {r}", o="sqdmull sqdmlal sqdmlsl", r="v0.4s,v1.8h,v2.8h v0.2d,v1.4s,v2.4s v0.4s,v1.8h,v2.h[3]"); T.extend(["pmull v0.8h, v1.8b, v2.8b", "pmull2 v0.8h, v1.16b, v2.16b"])
+add("tbx v0.{a}, {{v}}, v3.{a}", a=BYTES, v="v1.16b v1.16b-v2.16b v0.16b-v2.16b"); T.extend(["sev; wfe", "mrs x1, fpcr; msr fpcr, x1", "mrs x1, dczid_el0; mov x1, #0"])
+add("{o} v0.{a}, v1.{a}, v2.{a}", o="facge facgt fmulx frecps frsqrts", a=FL); add("{o} {r}0, {r}1, {r}2", o="facge facgt fmulx frecps frsqrts", r="s d"); add("fmulx {r}", r="v0.4s,v1.4s,v2.s[3] s0,s1,v2.s[1]")
+add("{o} v0.{a}, v1.{a}", o="frecpe frsqrte", a=FL); add("{o} {r}0, {r}1", o="frecpe frsqrte fcvtns fcvtnu fcvtas fcvtau fcvtps fcvtpu fcvtms fcvtmu", r="s d"); add("{o} v0.{a}, v1.{a}", o="urecpe ursqrte", a="4s 2s")
+add("fmul v1.4s, v1.4s, v0.s[0]; {o}", o="frecpe,v0.4s,v1.4s frsqrte,v0.4s,v1.4s"); T[-2:] = ["ushr v1.4s, v1.4s, #9; frecpe v0.4s, v1.4s", "ushr v1.4s, v1.4s, #10; frsqrte v0.4s, v1.4s", "ushr v1.2d, v1.2d, #12; frecpe v0.2d, v1.2d", "ushr v1.2d, v1.2d, #13; frsqrte v0.2d, v1.2d", "fccmpe s0, s1, #3, ne; cset w1, hi"]
 add("{o} d0, d1, d2", o="add sub cmeq cmhi cmgt cmge cmhs ushl sshl"); add("{o} d0, d1, #7", o="shl ushr sshr usra ssra")
 add("cm{o} d0, d1, #0", o="eq gt ge lt le"); add("addp d0, v1.2d")
 add("ext v0.16b, v1.16b, v2.16b, #{n}", n="1 4 8 15"); add("ext v0.8b, v1.8b, v2.8b, #{n}", n="1 4 7")
@@ -105,6 +118,13 @@ FP = re.compile(r"\bf(add|sub|mul|div|ml|mi|ma|ms|cvt|sq|n|r|ab|ma|cs|mov)")
 
 def main():
     pick = [t for t in dict.fromkeys(T) if len(sys.argv) < 2 or sys.argv[1] in t]
+    if "INSN_PART" in os.environ:
+        k, parts = map(int, os.environ["INSN_PART"].split("/"))
+        pick = pick[k::parts]
+    elif len(pick) >= 100:                                           # every processor takes some
+        parts = min(os.cpu_count(), 8)
+        runs = [subprocess.Popen([sys.executable, *sys.argv], env=dict(os.environ, INSN_PART=f"{k}/{parts}")) for k in range(parts)]
+        return max([r.wait() for r in runs])
     with tempfile.TemporaryDirectory() as d:
         p = lambda n: os.path.join(d, n)
         sh = lambda *c, **k: subprocess.run(c, capture_output=True, timeout=100, **k)

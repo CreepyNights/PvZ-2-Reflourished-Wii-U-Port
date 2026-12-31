@@ -44,7 +44,7 @@ class Vec:
         if name[0] not in "vbhsdq" or name == "sp":
             raise self.bad(f"{i.mnemonic} {i.op_str}")
         n = int(name[1:])
-        self.fn.fused.add(n)
+        self.fn.used |= 1 << 32 + n
         self.fn.fkind.setdefault(n, set()).add(128)
         idx = o.vector_index if o.vector_index is not None and o.vector_index >= 0 else None
         if idx is not None:
@@ -59,7 +59,7 @@ class Vec:
     def out(self, n, body, keep=False, bits=128):
         """keep: the lanes start with the register's old value. bits: how much the instruction writes;
         everything above is cleared."""
-        self.fn.written.add(("f", n))
+        self.fn.written |= 1 << 32 + n
         start = f"t_ = f{n};" if keep else "t_.q[0] = t_.q[1] = 0;"
         end = (" t_.q[1] = 0;" if keep and bits < 128 else "") + (" t_.hi_ = 0;" if keep and bits == 32 else "")
         return f"{{ freg t_; {start} {' '.join(body)}{end} f{n} = t_; }}"
@@ -108,7 +108,7 @@ class Vec:
             if sidx is not None:
                 return self.out(d, [f"{self.T(sb, j)} = {lane(s, sb, sidx)};" for j in range(cnt)])
             if m == "mov":
-                self.fn.written.add(("f", d))
+                self.fn.written |= 1 << 32 + d
                 return f"f{d} = f{s};" + (f" f{d}.q[1] = 0;" if cnt * b == 64 else "")
         if m in ("mov", "ins", "fmov") and didx is not None:
             e = f"(uint{b}_t){self.gpr(1)}" if self.isreg(1, "wx") else self.src(1, 0)
@@ -164,6 +164,8 @@ class Vec:
                  "aba": "{t} + g_absdiff({x}, {y})", "qadd": f"g_sat({{x}} + {{y}}, {lo(sg)}, {hi(sg)})",
                  "qsub": f"g_sat({{x}} - {{y}}, {lo(sg)}, {hi(sg)})"}[m[1:]]
             return each(lambda j: f"({U})({f.format(x=x(j), y=y(j), t=self.T(b, j))})", keep=m[1:] == "aba")
+        if b == 64 and m in ("uqadd", "sqadd", "uqsub", "sqsub"):
+            return each(lambda j: f"g_{m}64({S(1, j)}, {S(2, j)})")
         if m in ("sqdmulh", "sqrdmulh") and b in (16, 32):
             r = f" + (1ll << {b - 2})" if m == "sqrdmulh" else ""   # halved before the shift, so nothing overflows
             return each(lambda j: f"({U})g_sat(((int64_t){S(1, j, 's')} * {S(2, j, 's')}{r}) >> {b - 1}, {lo('s')}, {hi('s')})")
@@ -194,6 +196,33 @@ class Vec:
             return each(lambda j: f"({U}){e(j)}")
         if m in ("ushl", "sshl"):
             return each(lambda j: f"({U})g_{m}{b}({S(1, j)}, (int8_t){S(2, j)})")
+        if m == "sqshlu":
+            return each(lambda j: f"({U})({S(1, j, 's')} < 0 ? 0 : g_shift({S(1, j)}, {o[2].imm}, {b}, 0, 0, 1))")
+        if m[1:] in ("rshl", "qshl", "qrshl") and m[0] in "us":      # rounded when it goes right, clamped when it goes left
+            by = (lambda j: f"(int8_t){S(2, j)}") if o[2].type == A.ARM64_OP_REG else (lambda j: o[2].imm)
+            x = (lambda j: f"(uint64_t)(int64_t){S(1, j, 's')}") if m[0] == "s" else (lambda j: S(1, j))
+            return each(lambda j: f"({U})g_shift({x(j)}, {by(j)}, {b}, {int(m[0] == 's')}, {int('r' in m[:3])}, {int('q' in m)})")
+        if m in ("sqabs", "sqneg"):
+            f = f"{{u}} == {1 << (b - 1):#x}ull ? {(1 << (b - 1)) - 1:#x}ull : " + ("{s} < 0 ? 0 - {u} : {u}" if m == "sqabs" else "0 - {u}")
+            return each(lambda j: f"({U})({f.format(u=S(1, j), s=S(1, j, 's'))})")
+        if m in ("suqadd", "usqadd"):                                # one side signed, the other not
+            if b < 64:
+                return each(lambda j: f"({U})g_sat((int64_t){lane(d, b, j, m[0])} + {S(1, j, 'u' if m[0] == 's' else 's')}, {lo(m[0])}, {hi(m[0])})")
+            return each(lambda j: f"g_{m}64({lane(d, b, j)}, {S(1, j)})")
+        if m == "cls":
+            return each(lambda j: f"({U})(clz32(({U})({S(1, j)} ^ ({S(1, j, 's')} >> 1))) - {33 - b})")
+        if m == "rbit":
+            return each(lambda j: f"(uint8_t)(rbit_32({S(1, j)}) >> 24)")
+        if m == "pmul":
+            return each(lambda j: f"(uint8_t)g_pmul8({S(1, j)}, {S(2, j)})")
+        if fp and m in ("facge", "facgt"):
+            return each(lambda j: f"__builtin_fabs{sfx}({S(1, j, 'f')}) {'>=' if m == 'facge' else '>'} __builtin_fabs{sfx}({S(2, j, 'f')}) ? ({U})~({U})0 : 0")
+        if fp and m in ("fmulx", "frecps", "frsqrts"):
+            return each(lambda j: f"g_{m}{sfx}({S(1, j, 'f')}, {S(2, j, 'f')})", "f")
+        if fp and m in ("frecpe", "frsqrte"):
+            return each(lambda j: f"g_{m}{sfx}({S(1, j, 'f')})", "f")
+        if m in ("urecpe", "ursqrte"):
+            return each(lambda j: f"g_{m}({S(1, j)})")
         if fp and m in FP2 and n == 3:
             return each(lambda j: f"{S(1, j, 'f')} {FP2[m]} {S(2, j, 'f')}", "f")
         if fp and m in ("fmla", "fmls"):
@@ -233,10 +262,12 @@ class Vec:
             g = int(m[3:]) // b
             x = lanes(1)
             return put([x[j ^ (g - 1)] for j in range(cnt)])
-        if m == "tbl":
+        if m in ("tbl", "tbx"):
             tabs = [self.arr(k)[0] for k in range(1, n - 1)]
             idx = lanes(n - 1)
             get = " : ".join(f"{idx[0]} < {16 * (t + 1)} ? f{r}.b[I8(({idx[0]}) & 15)]" for t, r in enumerate(tabs))
+            if m == "tbx":                                           # out of reach: stays as it was
+                return self.out(d, [f"{self.T(b, j)} = {get.replace(idx[0], e)} : {self.T(b, j)};" for j, e in enumerate(idx)], True, cnt * b)
             return put([get.replace(idx[0], e) + " : 0" for e in idx])
 
         # ---- narrower, wider, across
@@ -246,13 +277,13 @@ class Vec:
             return self.out(d, [f"{self.T(b, half + j)} = ({U})(((uint64_t){S(1, j)} {op} {S(2, j)}{r}) >> {b});" for j in range(self.arr(1)[1])], two)
         N = {"rshrn": ("u", 1, ""), "uqshrn": ("u", 0, "u"), "uqrshrn": ("u", 1, "u"), "sqshrn": ("s", 0, "s"),
              "sqrshrn": ("s", 1, "s"), "sqshrun": ("s", 0, "u"), "sqrshrun": ("s", 1, "u")}
-        if base in N and b < 32 or base == "rshrn":
+        if base in N:
             sg, rnd, sat = N[base]
             c1, half, v = self.arr(1), cnt // 2 if two else 0, o[2].imm
             body = []
             for j in range(c1[1]):
                 e = f"g_rshr{c1[2]}_{sg}({S(1, j)}, {v})" if rnd else f"({S(1, j, sg)} >> {v})"
-                e = f"g_sat((int64_t){e}, {lo(sat)}, {hi(sat)})" if sat else e
+                e = e if not sat else f"g_satu({e}, {hi(sat)})" if sg == "u" else f"g_sat((int64_t){e}, {lo(sat)}, {hi(sat)})"
                 body.append(f"{self.T(b, half + j)} = ({U}){e};")
             return self.out(d, body, two)
         if base in ("xtn", "shrn", "sqxtn", "uqxtn", "sqxtun", "fcvtn"):
@@ -296,6 +327,16 @@ class Vec:
                     e = {"mull": p, "mlal": f"{t} + {p}", "mlsl": f"{t} - {p}"}[op]
                 body.append(f"{t} = ({U})({e});")
             return self.out(d, body, op in ("abal", "mlal", "mlsl"))
+        far = lambda k, j: j + (cnt if two and self.arr(k)[3] is None else 0)
+        if base in ("sqdmull", "sqdmlal", "sqdmlsl") and b in (32, 64):
+            body = []
+            for j in range(cnt):
+                p = f"({U})((int{b}_t){S(1, far(1, j), 's')} * {S(2, far(2, j), 's')})"
+                e = f"g_sqadd{b}({p}, {p})"
+                body.append(f"{self.T(b, j)} = " + (e if base == "sqdmull" else f"g_sq{'add' if base == 'sqdmlal' else 'sub'}{b}({self.T(b, j)}, {e})") + ";")
+            return self.out(d, body, base != "sqdmull", cnt * b)
+        if base == "pmull" and b == 16:
+            return self.out(d, [f"{self.T(b, j)} = g_pmul8({S(1, far(1, j))}, {S(2, far(2, j))});" for j in range(cnt)])
         if m in ("addp", "faddp", "fmaxp", "fminp", "fmaxnmp", "fminnmp", "umaxp", "uminp", "smaxp", "sminp"):
             k = "f" if m[0] == "f" else m[0] if m[0] in "us" else "u"
             x = [S(1, j, k) for j in range(self.arr(1)[1])] + ([S(2, j, k) for j in range(self.arr(2)[1])] if n == 3 else [])
@@ -306,6 +347,11 @@ class Vec:
         if m in ("addv", "uaddlv", "saddlv"):
             wide = f"(uint{b}_t)(int{b}_t)" if m != "addv" else ""
             return put([" + ".join(wide + S(1, j, "s" if m[0] == "s" else "u") for j in range(self.arr(1)[1]))])
+        if m in ("fmaxv", "fminv", "fmaxnmv", "fminnmv"):
+            f, x = FMINMAX[m[:-1]] + sfx, [S(1, j, "f") for j in range(self.arr(1)[1])]
+            while len(x) > 1:
+                x = [f"{f}({p}, {q})" for p, q in zip(x[::2], x[1::2])]
+            return self.out(d, [f"{self.T(b, 0, 'f')} = {x[0]};"])
         if m in ("umaxv", "uminv", "smaxv", "sminv"):
             c, op = self.arr(1)[1], "<" if "min" in m else ">"
             return self.out(d, [f"{self.T(b, 0)} = {S(1, 0)};"] +
@@ -342,12 +388,14 @@ class Vec:
                 body.append(f"{t} = ldu{b}(p_ + {off});" if load else f"stu{b}(p_ + {off}, {t});")
             off += b // 8
         if load:
-            self.fn.written |= {("f", r[0]) for r in regs}
+            for r in regs:
+                self.fn.written |= 1 << 32 + r[0]
+                self.fn.partial |= 0 if idx is None else 1 << 32 + r[0]          # the other lanes stay
         return f"{{ {' '.join(body)} {post} }}"
 
     def arr1(self, k):
         n = int(self.i.reg_name(self.i.operands[k].reg)[1:])
-        self.fn.fused.add(n)
+        self.fn.used |= 1 << 32 + n
         self.fn.fkind.setdefault(n, set()).add(128)
         spec = self.i.op_str.split("}")[0].split(".")[1].split(",")[0].strip()       # 4s, or s
         idx = self.i.op_str.split("}")[1]

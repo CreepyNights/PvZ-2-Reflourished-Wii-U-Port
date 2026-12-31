@@ -10,7 +10,11 @@ uint32_t guest_block(uint32_t size, uint32_t align) {
     if (align < 16) align = 16;
     if (size > 0x7fffff00u - align) return 0;
     uint8_t *p = malloc(size + align + 8);
-    if (!p) return 0;
+    if (!p) {
+        static int told;
+        if (told++ < 5) host_sayf("no memory left for %u bytes", (unsigned)size);
+        return 0;
+    }
     uint32_t a = ((uint32_t)(uintptr_t)p + 8 + align - 1) & ~(align - 1);
     PTR(uint32_t, a)[-1] = (uint32_t)(uintptr_t)p;
     PTR(uint32_t, a)[-2] = size;
@@ -88,11 +92,23 @@ I(qsort) {
 #define M1(name) I(name) { c->f[0].d = name(c->f[0].d); } I(name##f) { c->f[0].s = name##f(c->f[0].s); }
 #define M2(name) I(name) { c->f[0].d = name(c->f[0].d, c->f[1].d); } I(name##f) { c->f[0].s = name##f(c->f[0].s, c->f[1].s); }
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(exp) M1(log) M1(log10) M1(log2) M1(floor) M1(ceil) M1(sqrt) M1(round)
-M2(pow) M2(fmod) M2(atan2) M2(hypot)
+M1(sinh) M1(cosh) M1(tanh) M1(asinh) M1(acosh) M1(atanh) M1(exp2) M1(expm1) M1(log1p) M1(cbrt) M1(trunc) M1(rint) M1(nearbyint) M1(logb)
+M2(pow) M2(fmod) M2(atan2) M2(hypot) M2(fmin) M2(fmax) M2(fdim) M2(remainder) M2(copysign) M2(nextafter)
+/* long is 64 bits for the guest */
+#define TOLONG(name) I(name) { RET((int64_t)name(c->f[0].d)); } I(name##f) { RET((int64_t)name##f(c->f[0].s)); }
+TOLONG(llrint) TOLONG(llround)
+I(ldexp) { c->f[0].d = ldexp(c->f[0].d, (int)X(0)); }
+I(ldexpf) { c->f[0].s = ldexpf(c->f[0].s, (int)X(0)); }
+I(scalbln) { int64_t n = (int64_t)c->x[0]; c->f[0].d = ldexp(c->f[0].d, n > 9999 ? 9999 : n < -9999 ? -9999 : (int)n); }
+I(ilogb) { RETI(ilogb(c->f[0].d)); }
+I(ilogbf) { RETI(ilogbf(c->f[0].s)); }
+I(frexpf) { int e; c->f[0].s = frexpf(c->f[0].s, &e); stu32(X(0), (uint32_t)e); }
+I(fma) { c->f[0].d = fma(c->f[0].d, c->f[1].d, c->f[2].d); }
+I(fmaf) { c->f[0].s = fmaf(c->f[0].s, c->f[1].s, c->f[2].s); }
+I(sincos) { double v = c->f[0].d; stf64(X(0), sin(v)); stf64(X(1), cos(v)); }
 I(modf) { double w, r = modf(c->f[0].d, &w); stf64(X(0), w); c->f[0].d = r; }
 I(modff) { float w, r = modff(c->f[0].s, &w); stf32(X(0), w); c->f[0].s = r; }
 I(frexp) { int e; c->f[0].d = frexp(c->f[0].d, &e); stu32(X(0), (uint32_t)e); }
-I(lroundf) { RET((int64_t)llroundf(c->f[0].s)); }
 I(sincosf) { float v = c->f[0].s; stf32(X(0), sinf(v)); stf32(X(1), cosf(v)); }
 
 /* setjmp itself is written into the function that calls it: see setjmp in recomp.py */
@@ -115,8 +131,10 @@ static const HostFn table[] = {
     { "__memmove_chk", i_memmove }, { "__strlen_chk", i_strlen },
     F(strcat), F(strchr), F(strrchr), F(strstr), F(qsort),
     FF(sin), FF(cos), FF(tan), FF(asin), FF(acos), FF(atan), FF(exp), FF(log), FF(log10), FF(log2), FF(floor), FF(ceil),
-    FF(sqrt), FF(round), FF(pow), FF(fmod), FF(atan2), FF(hypot), F(frexp),
-    F(modf), F(modff), F(lroundf), F(sincosf),
+    FF(sqrt), FF(round), FF(pow), FF(fmod), FF(atan2), FF(hypot), FF(frexp), FF(sinh), FF(cosh), FF(tanh), FF(asinh), FF(acosh), FF(atanh), FF(exp2),
+    FF(expm1), FF(log1p), FF(cbrt), FF(trunc), FF(rint), FF(nearbyint), FF(logb), FF(fmin), FF(fmax), FF(fdim), FF(remainder), FF(copysign), FF(nextafter),
+    FF(llrint), FF(llround), { "lrint", i_llrint }, { "lrintf", i_llrintf }, { "lround", i_llround }, { "lroundf", i_llroundf }, FF(ldexp),
+    { "scalbn", i_ldexp }, { "scalbnf", i_ldexpf }, F(scalbln), FF(ilogb), FF(fma), F(modf), F(modff), FF(sincos),
     F(longjmp), { "_longjmp", i_longjmp }, { "siglongjmp", i_longjmp }, { "__longjmp_chk", i_longjmp },
     F(setjmp), { "_setjmp", i_setjmp }, { "sigsetjmp", i_setjmp }, { "__sigsetjmp", i_setjmp },
     F(A64HookFunction), F(A64HookFunctionV),
@@ -129,7 +147,7 @@ const unsigned host_core_count = sizeof table / sizeof *table;
 void (*guest_find_import(const char *name))(Ctx *) {
     const struct { const HostFn *t; unsigned n; } all[] = {
         { host_core, host_core_count }, { host_text, host_text_count }, { host_file, host_file_count },
-        { &host_gl_count ? host_gl : 0, &host_gl_count ? host_gl_count : 0 }, { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
+        { &host_gl_count ? host_gl : 0, &host_gl_count ? host_gl_count : 0 }, { &host_sound_count ? host_sound : 0, &host_sound_count ? host_sound_count : 0 }, { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
     for (unsigned a = 0; a < sizeof all / sizeof *all; a++)
         for (unsigned k = 0; k < all[a].n; k++) if (!strcmp(all[a].t[k].name, name)) return all[a].t[k].fn;
     return 0;

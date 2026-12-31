@@ -25,6 +25,44 @@ void host_sayf(const char *fmt, ...) {
 float g_sqrtf(float v) { return sqrtf(v); }
 double g_sqrt(double v) { return sqrt(v); }
 
+/* 1/x and 1/sqrt(x) to 8 bits, which programs then refine: every ARM gives these exact bits */
+static uint32_t recip(uint32_t a) { return ((1u << 19) / (a * 2 + 1) + 1) / 2; }          /* 256..511 -> 256..511 */
+static uint32_t rsqrt(uint32_t a) {                                                         /* 128..511 -> 256..511 */
+    a = a < 256 ? a * 2 + 1 : (a | 1) * 2;
+    uint32_t b = (uint32_t)sqrt(268435456.0 / a);
+    while (a * b * b >= 1u << 28) b--;
+    while (a * (b + 1) * (b + 1) < 1u << 28) b++;
+    return (b + 1) / 2;
+}
+#define ESTIMATES(sfx, w, T, M, E)                               /* M bits after the point, exponents up to E */ \
+T g_frecpe##sfx(T v) { \
+    uint##w##_t u = f2bits##w(v), sign = u & (uint##w##_t)1 << (w - 1), m = u & (((uint##w##_t)1 << M) - 1); \
+    int e = (int)(u >> M & E); \
+    if (v != v) return v + v; \
+    if (e == E) return bits2f##w(sign); \
+    if (!e && !(m >> (M - 2))) return bits2f##w(sign | (uint##w##_t)E << M);  /* too small: infinite */ \
+    if (!e) { e = m >> (M - 1) ? 0 : -1; m = m << (1 - e) & (((uint##w##_t)1 << M) - 1); } \
+    uint##w##_t r = (uint##w##_t)(recip(256 | (uint32_t)(m >> (M - 8))) & 255) << (M - 8); \
+    e = E - 2 - e;                                       /* 253 or 2045, less the exponent */ \
+    if (e < 1) r = (r | (uint##w##_t)1 << M) >> (1 - e), e = 0; \
+    return bits2f##w(sign | (uint##w##_t)e << M | r); \
+} \
+T g_frsqrte##sfx(T v) { \
+    uint##w##_t u = f2bits##w(v), m = u & (((uint##w##_t)1 << M) - 1); \
+    int e = (int)(u >> M & E); \
+    if (v != v) return v + v; \
+    if (v == 0) return bits2f##w((u & (uint##w##_t)1 << (w - 1)) | (uint##w##_t)E << M); \
+    if (v < 0) return bits2f##w(((uint##w##_t)E * 2 + 1) << (M - 1)); \
+    if (e == E) return 0; \
+    if (!e) { while (!(m >> (M - 1))) m <<= 1, e--; m = m << 1 & (((uint##w##_t)1 << M) - 1); } \
+    uint32_t a = 256 | (uint32_t)(m >> (M - 8)); \
+    uint##w##_t r = (uint##w##_t)(rsqrt(e & 1 ? a >> 1 : a) & 255) << (M - 8); \
+    return bits2f##w((uint##w##_t)((E / 2 * 3 - 1 - e) / 2) << M | r); \
+}
+ESTIMATES(, 64, double, 52, 2047) ESTIMATES(f, 32, float, 23, 255)
+uint32_t g_urecpe(uint32_t v) { return v >> 31 ? recip(v >> 23) << 23 : ~0u; }
+uint32_t g_ursqrte(uint32_t v) { return v >> 30 ? rsqrt(v >> 23) << 23 : ~0u; }
+
 #ifdef __WIIU__
 #include <coreinit/atomic.h>
 int guest_cas32(uint32_t *p, uint32_t want, uint32_t v) {        /* the OS call works around a CPU erratum */
@@ -64,17 +102,24 @@ static const char *place(char *s, uint32_t n, uint32_t va) {
     return s;
 }
 static const GuestFn *translated(uint32_t at) {                  /* whose PowerPC code this is; NULL: the host's */
+    static uint32_t end;                                         /* the calls to the host are linked right after what is translated */
     const GuestFn *f = 0;
+    if (!end) {
+        uint32_t last = 0, calls = guest_import_count ? (uint32_t)(uintptr_t)guest_imports[0].stub : 0;
+        for (uint32_t i = 0; i < guest_fn_count; i++) if ((uint32_t)(uintptr_t)guest_fns[i].fn > last) last = (uint32_t)(uintptr_t)guest_fns[i].fn;
+        end = calls > last ? calls : ~0u;
+    }
+    if (at >= end) return 0;
     for (uint32_t i = 0; i < guest_fn_count; i++) {
         uint32_t a = (uint32_t)(uintptr_t)guest_fns[i].fn;
         if (a <= at && at - a < 1u << 20 && (!f || a > (uint32_t)(uintptr_t)f->fn)) f = &guest_fns[i];
     }
     return f;
 }
-void guest_where(uint32_t pc, uint32_t sp) {
+void guest_where(uint32_t pc, uint32_t sp, int most) {
     char s[120];
     uint32_t last = 0;
-    for (int n = 0, all = 0; n < 24 && all < 200; all++) {
+    for (int n = 0, all = 0; n < most && all < 200; all++) {
         const GuestFn *f = translated(pc);
         if (f && f->va != last) { last = f->va; n++; host_sayf("  in %s %s", place(s, sizeof s, f->va), f->name ? f->name : ""); }
 #if defined __powerpc__ || defined __PPC__
@@ -88,8 +133,29 @@ void guest_where(uint32_t pc, uint32_t sp) {
 #endif
     }
 }
+/* What each thread asked of Android last, in a ring in its block: how many times, and 15 of them. */
+#define ASKED_AT 256
+typedef struct { uint32_t k, x[3]; } Asked;
+static int text(char *s, uint32_t n, uint32_t a) {               /* what an argument points to, if that is text */
+    uint32_t k = 0;
+    if (a < 4096 || !host_readable(a, n)) return 0;
+    for (const char *p = PTR(char, a); k + 1 < n && p[k] >= ' ' && p[k] < 127; k++) s[k] = p[k];
+    s[k] = 0;
+    return k > 3;
+}
+void guest_asked(uint32_t block, int most) {
+    const Asked *a = PTR(Asked, block + ASKED_AT);
+    for (uint32_t n = a->k, k = 0; k < n && k < 15 && (int)k < most; k++) {
+        const Asked *e = a + 1 + (n - k) % 15;
+        char s[2][60] = { "", "" };
+        int t0 = text(s[0], sizeof s[0], e->x[0]), t1 = text(s[1], sizeof s[1], e->x[1]);
+        if (e->k < guest_import_count) host_sayf("  %s %s(%x, %x, %x)%s%s%s%s", k ? "before that" : "last call", guest_imports[e->k].name, (unsigned)e->x[0], (unsigned)e->x[1], (unsigned)e->x[2], t0 ? "  " : "", t0 ? s[0] : "", t1 ? "  " : "", t1 ? s[1] : "");
+    }
+}
 static void __attribute__((noreturn)) halt(void) {
-    guest_where(0, (uint32_t)(uintptr_t)__builtin_frame_address(0));
+    uint32_t sp = (uint32_t)(uintptr_t)__builtin_frame_address(0);
+    guest_where(0, sp, 24);
+    guest_asked(threads_block(sp), 15);
     if (host_halt) host_halt();
     abort();
 }
@@ -100,6 +166,8 @@ void guest_stop(const char *why) {
 }
 
 void guest_import(Ctx *c, uint32_t k) {
+    Asked *a = PTR(Asked, (uint32_t)c->tls + ASKED_AT), *e = a + 1 + ++a->k % 15;
+    e->k = k; e->x[0] = (uint32_t)c->x[0]; e->x[1] = (uint32_t)c->x[1]; e->x[2] = (uint32_t)c->x[2];
     if (!bound[k]) guest_stop(guest_imports[k].name);
     bound[k](c);
 }
@@ -179,7 +247,7 @@ int guest_place(void) {
     uint8_t *p = calloc(1, guest_image_size + 4 * (HOST_FNS + HOOKS) + 4096);
     guest_table = calloc(guest_image_size / 4 + HOST_FNS, sizeof *guest_table);
     uint32_t stack = guest_alloc(STACK);
-    tls = guest_alloc(256);                                      /* the stack protector reads tls + 40 */
+    tls = guest_alloc(TLS_SIZE);                                 /* the stack protector reads tls + 40 */
     if (!p || !guest_table || !stack || !tls) return 0;
     threads_init(tls, stack, STACK);
     guest_base = ((uint32_t)(uintptr_t)p + 4095) & ~4095u;       /* adrp works in 4 KiB pages */

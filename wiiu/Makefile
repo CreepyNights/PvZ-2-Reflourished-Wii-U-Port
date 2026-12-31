@@ -13,7 +13,7 @@ LIBS    := -lz -lwut -lm
 RUNTIME := guest.o imports.o libc_text.o libc_file.o libc_sys.o libz.o threads.o
 BENCH   := $(addprefix $(O)/,main.o kernels.o kernels_a64.o $(RUNTIME))
 LIBC    := $(addprefix $(O)/,libc.o libc_a64.o $(RUNTIME))
-GAME    := $(addprefix $(O)/,game_main.o game_a64.o jni.o game.o gl_none.o $(RUNTIME))
+GAME    := $(addprefix $(O)/,game_main.o game_a64.o jni.o game.o gl_none.o sound.o $(RUNTIME))
 LD      := $(CC)
 VPATH   := .:../runtime:../bench:../build:../build/libc:../build/game
 

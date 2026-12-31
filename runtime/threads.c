@@ -10,6 +10,7 @@
 /* ---- host */
 #ifdef __WIIU__
 #include <coreinit/event.h>
+#include <coreinit/memorymap.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -130,7 +131,6 @@ static int64_t until(uint32_t ts, int monotonic) {
 /* ---- threads. pthread_t is the address of the thread's block, which is also its tpidr_el0. */
 #define KEYS 128
 #define THREAD_AT 136                                            /* in the block: our Thread */
-#define TLS_SIZE 256
 #define DEFAULT_STACK 0xfc000u
 typedef struct Dtor { struct Dtor *next; uint32_t fn; uint64_t arg; } Dtor;
 typedef struct Thread {
@@ -141,6 +141,7 @@ typedef struct Thread {
     Dtor *dtors;
     jmp_buf leave;
     void *host_stack;
+    uint32_t host_size;
     Host host;
 } Thread;
 static Lock big, files_lock, java;
@@ -238,7 +239,7 @@ static void thread_run(Thread *t) {
 #ifdef __WIIU__
 static int entry(int n, void *t) { (void)n; thread_run(t); return 0; }
 static int host_start(Thread *t, uint32_t size) {
-    t->host_stack = memalign(16, size);
+    t->host_stack = memalign(16, t->host_size = size);
     if (!t->host_stack || !OSCreateThread(&t->host.os, (OSThreadEntryPointFn)entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_ANY)) return 0;
     OSSetThreadRunQuantum(&t->host.os, QUANTUM);
     OSResumeThread(&t->host.os);
@@ -256,6 +257,18 @@ static int host_start(Thread *t, uint32_t size) {
 }
 #endif
 
+uint32_t threads_block(uint32_t sp) {
+    for (Thread *t = threads; t; t = t->next) if (t->host_stack && sp - ADDR(t->host_stack) < t->host_size) return t->tls;
+    return first.tls;
+}
+int host_readable(uint32_t a, uint32_t n) {
+#ifdef __WIIU__
+    return OSIsAddressValid(a) && OSIsAddressValid(a + n - 1);
+#else
+    return a >= guest_base && a - guest_base < guest_image_size - n;
+#endif
+}
+
 /* For a program that seems stuck: what every thread is doing. Reads without locks. */
 void threads_report(void (*say)(const char *fmt, ...)) {
     for (Thread *t = threads; t; t = t->next) {
@@ -263,9 +276,11 @@ void threads_report(void (*say)(const char *fmt, ...)) {
         const OSThread *o = t == &first ? 0 : &t->host.os;
         say("thread %u: fn %x finished %d; os state %d suspended %d pc %x lr %x", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished,
             o ? (int)o->state : -1, o ? (int)o->suspendCounter : 0, o ? (unsigned)o->context.srr0 : 0, o ? (unsigned)o->context.lr : 0);
+        if (o && !t->finished && host_readable(o->context.gpr[1], 8)) guest_where(o->context.srr0, o->context.gpr[1], 8);
 #else
         say("thread %u: fn %x finished %d", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished);
 #endif
+        guest_asked(t->tls, 3);
     }
     for (int k = 0; k < BUCKETS; k++) for (Waiter *w = buckets[k].first; w; w = w->next)
         say("waiting at %x (image + %x) while %x; now %x", (unsigned)w->at, (unsigned)(w->at - guest_base), (unsigned)w->value, (unsigned)*WORD(w->at));

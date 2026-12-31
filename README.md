@@ -59,11 +59,11 @@ resultado contiene código del juego: es para tu consola, no para compartir.
   mediante `runtime/game.c`.
 - `python3 bench/insn.py` compara 1501 formas de instrucción, una a una, con un ARM64 emulado.
 - Un programa de 11 librerías del tamaño del juego (OpenCV, FreeType y otras: 454 MiB de C) se compila con
-  `build.py` en unos 20 minutos con 4 núcleos. Son 111 MiB de código y constantes, en un `.wuhb` de 72 MiB. En Cemu
+  `build.py` en unos 20 minutos con 4 núcleos. Son 111 MiB de código, en un `.wuhb` de 72 MiB. En Cemu
   arranca y FreeType, al final del todo, dibuja las mismas 584 letras que en el PC, pero solo con
   `--force-interpreter`: con el recompilador de Cemu se cierra. Aún no se ha probado en una consola.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
-- Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
+- La Wii U admite 224 MiB de código, pero Aroma solo da 64 a los `.wuhb`. Una librería de 27 MiB (OpenCV) se traduce entera en
   96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con
   `-Os`. Compilarla entera serían unos 73 o 44 minutos de CPU.
 - El APK de Reflourished 1.5.0 solo trae ARM64: 22,4 MiB de código en `libPVZ2`, 3,9 en `libRFLib` y
@@ -87,7 +87,8 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Arrancar el juego real en la consola y corregir lo que falle.
+1. Cargar el juego en la consola: son 91 MiB de código, y Aroma da 64 a los `.wuhb` (error 160-2200 al abrirlo).
+   Un título instalado puede pedir hasta 224. Después, corregir lo que falle.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp` y Java (JNI). Los

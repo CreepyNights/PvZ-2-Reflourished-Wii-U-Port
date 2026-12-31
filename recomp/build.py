@@ -10,6 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
 RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "gl_none"]
 FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
+LIMIT = 50 << 20                                                     # of the 64 MiB that Aroma sets (MochaPayload, max_codesize)
 unix = lambda p: p.replace("\\", "/")                                # what every tool of devkitPro takes, on Windows too
 
 
@@ -130,13 +131,16 @@ def main():
     try:
         sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "@link.rsp",
            f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", "-lz", "-lwut", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
-        size = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", f"{out}.elf").splitlines()[1].split()
+        sizes = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", "-A", f"{out}.elf")
+        code = int(re.search(r"^\.text\s+(\d+)", sizes, re.M)[1])
         sh(f"{d}/tools/bin/elf2rpl{EXE}", f"{out}.elf", f"{out}.rpx")
         sh(f"{d}/tools/bin/wuhbtool{EXE}", f"{out}.rpx", f"{out}.wuhb", "--name", a.name, "--short-name", a.name, "--author", "homebrew")
     except RuntimeError as e:
         sys.exit(str(e))
     os.remove(f"{out}.elf")
-    print(f"{out}.wuhb: {os.path.getsize(out + '.wuhb') / 2**20:.0f} MiB; in memory, {int(size[0]) / 2**20:.0f} MiB of code and constants; linked in {time.time() - t:.0f} s")
+    print(f"{out}.wuhb: {os.path.getsize(out + '.wuhb') / 2**20:.0f} MiB; {code / 2**20:.0f} MiB of code; linked in {time.time() - t:.0f} s")
+    if code > LIMIT:
+        print("The console will NOT open it like this: Aroma gives a .wuhb 64 MiB for code, and the loader needs some of them.")
 
 
 if __name__ == "__main__":

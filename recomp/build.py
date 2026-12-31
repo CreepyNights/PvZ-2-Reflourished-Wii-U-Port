@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compiles a translated game for the Wii U: folder of C files -> .wuhb
+"""Compiles a translated game for the Wii U: folder of C and C++ files -> .wuhb
 
   build.py out/pvz2                 needs devkitPro with devkitPPC, wut and ppc-zlib
   build.py out/pvz2 --jobs 4        fewer at a time, to keep using the computer
@@ -8,7 +8,7 @@ It can be stopped and started again: what is already compiled is kept in out/pvz
 import argparse, concurrent.futures as cf, glob, hashlib, io, os, re, subprocess, sys, tarfile, threading, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "sound", "shader_text", "texels"]
+RUNTIME = ["guest.c", "imports.c", "libc_text.c", "libc_file.c", "libc_sys.c", "libz.c", "threads.c", "throw.cc", "jni.c", "game.c", "sound.c", "shader_text.c", "texels.c"]
 FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
 CAFE = "https://github.com/Exzap/CafeGLSL/releases/download/v1.0.0-rc1/cafeglsl-1.0.0-rc1-wiiu-ppc.tar.xz"   # MIT license
 CAFE_SHA256 = "4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc"
@@ -109,16 +109,17 @@ def main():
     read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
     guest = read(f"{ROOT}/runtime/guest.h")
     heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h") + glob.glob(f"{ROOT}/wiiu/*.h")))
-    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c"] + [f"{ROOT}/runtime/{n}.c" for n in RUNTIME]
+    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
     plan = []
     for u in map(unix, units):
-        name, mine = os.path.basename(u), u.startswith(src + "/")
+        (name, kind), mine = os.path.splitext(os.path.basename(u)), u.startswith(src + "/")
         part = name.startswith("part") and mine
-        cc = [gcc, *FLAGS, f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w", f"-I{unix(ROOT)}/runtime", f"-I{cafe}/include", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
+        cc = [gcc, *(FLAGS if kind == ".c" else ["-std=gnu++17", *FLAGS[1:]]), f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w"]
+        cc += ["-fexceptions"] * (not part) + [f"-I{unix(ROOT)}/runtime", f"-I{cafe}/include", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
         h = hashlib.sha256(repr((version, cc[1:-4])).encode() + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
-        if name == "tables.c":
+        if name == "tables":
             h.update(open(f"{src}/image.bin", "rb").read())
-        plan.append((u, cc, f"{obj}/{name[:-2] if mine else 'own_' + name[:-2]}.{h.hexdigest()[:12]}.o", os.path.getsize(u)))
+        plan.append((u, cc, f"{obj}/{name if mine else 'own_' + name}.{h.hexdigest()[:12]}.o", os.path.getsize(u)))
     todo = [x for x in plan if not os.path.exists(x[2])]
     total, did, t0, lock = sum(x[3] for x in todo) or 1, [0, 0], time.time(), threading.Lock()
     print(f"{len(plan)} files, {len(todo)} to compile, {jobs} at a time" + (" (Ctrl+C stops; the same command goes on)" if todo else ""), flush=True)

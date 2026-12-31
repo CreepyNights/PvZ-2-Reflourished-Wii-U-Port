@@ -229,6 +229,7 @@ READS_ONLY = ("st", "cmp", "cmn", "tst", "cb", "tb", "ccm", "b", "fcmp", "fccmp"
 
 class Flow:
     """The part of a function (recomp.Fn) that knows where its instructions lead"""
+    land, astray = {}, 0                                             # address of a call -> (where an exception that comes out of it goes on, ...)
 
     # ---- which instructions
     def words(self, at, n):
@@ -249,6 +250,7 @@ class Flow:
         self.ins, self.jumps = [Word(i.address) if i.address in data else i for i in ins] if data else ins, {}
         self.unknown += [f"undecodable word at {a:#x}" for a in holes if a not in data]
         self.stop = self.end = self.va + (size & ~3)
+        self.land = self.lands()
         self.link()
         while self.unsettled():                                      # one table may be found by a way that goes through another
             self.link()
@@ -351,6 +353,10 @@ class Flow:
                     first.add(k + 1)
                     ends.append((k, to))
                 elif i.way == STOPS:
+                    first.add(k + 1)
+                elif i.address in self.land:
+                    led.add(where[self.land[i.address][0]])
+                    ends.append((k, [where[self.land[i.address][0]]]))
                     first.add(k + 1)
         first |= led
         first.discard(len(ins))

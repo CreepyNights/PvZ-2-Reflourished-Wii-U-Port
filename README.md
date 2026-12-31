@@ -69,6 +69,12 @@ resultado contiene código del juego: es para tu consola, no para compartir.
   `runtime/`: las 919 líneas que escribe son iguales.
 - `python3 bench/jnitest.py` ejecuta el mismo código nativo en un Java de verdad y sobre `runtime/jni.c`: las
   102 líneas que escribe son iguales. También comprueba que una librería pueda sustituir una función de otra.
+- `python3 bench/throwtest.py` lanza y atrapa errores de C++ (excepciones) de todas las formas: por clases, dentro de otros, desde
+  la librería, a través de `qsort`, con `setjmp`, desde cuatro hilos a la vez... El mismo programa se compila para Android con las
+  librerías de C++ de un NDK antiguo y de uno nuevo (baja 10 MB de Google) y, traducido, escribe lo mismo que en el PC. En Cemu
+  también, dentro de un programa de 72 MiB. Mientras no se lanza nada cuestan un 0,04 % de instrucciones; en una muestra de
+  OpenCV, un 4,5 % más de código y un 10 % más de compilación. En un programa con 200 000 funciones, el primer error tarda 0,3 s,
+  y los demás, alrededor de una milésima.
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
 - `python3 bench/scene.py` dibuja en el PC una imagen con 40 pruebas de OpenGL ES 2 (texturas de cada tipo, mezclas,
@@ -115,7 +121,7 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y
    Java (JNI). La red y los procesos dan error.
 5. Teclado y botones del GamePad (el táctil y B ya llegan al juego).
-6. Excepciones de C++: buscan en la pila del ARM64, que el código traducido no guarda igual. Sin probar.
+6. Ver las excepciones de C++ en la consola: funcionan en el emulador. `pvz2.txt` anota cada sitio que lanza una y cuántas van.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.

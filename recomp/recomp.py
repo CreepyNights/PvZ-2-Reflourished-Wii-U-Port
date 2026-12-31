@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Static recompiler: AArch64 ELF shared object -> C for a 32-bit big-endian host.
 
-  recomp.py translate lib.so -o out.c     translate a library into one file
+  recomp.py translate lib.so -o out.c     translate a library into one file; out.cc, if it catches C++ exceptions
   recomp.py translate game.apk --member libX.so -o folder
-                                          a large library, split into many files
+                                          a large library, split into many files, of C++ those that catch
   recomp.py imports game.apk              what its libraries still need from Android
   recomp.py coverage  lib.so              how much of a library the translator knows
   recomp.py apk       game.apk            the same for every ARM64 library in your own APK
@@ -22,7 +22,8 @@ except ModuleNotFoundError as e:
     sys.exit(f"Falta el modulo de Python '{e.name}'. Instalalo con:\n"
              "  python -m pip install capstone pyelftools")
 from neon import Vec, FMINMAX, ROUND, TOINT
-from flow import (Flow, decode, NAME, ENDS, HOOKERS, NOP, SP, LR, FLAGS, ARGS, RESULTS, LOST, NEVER_BACK, CALLS, MAY_JUMP, bits, beside_code, by_number, ended, saves)
+from flow import (Flow, decode, NAME, ENDS, HOOKERS, NOP, SP, LR, FLAGS, ARGS, RESULTS, LOST, NEVER_BACK, CALLS, CALLS_FAR, MAY_JUMP, bits, beside_code, by_number, ended, saves)
+from throws import CLIMBERS, THROWS, climbers, functions, landings
 
 OP_REG, OP_IMM, OP_MEM, OP_FP = A.ARM64_OP_REG, A.ARM64_OP_IMM, A.ARM64_OP_MEM, A.ARM64_OP_FP
 SFT = {A.ARM64_SFT_LSL: "lsl", A.ARM64_SFT_LSR: "lsr", A.ARM64_SFT_ASR: "asr", A.ARM64_SFT_ROR: "ror"}
@@ -78,6 +79,7 @@ class Lib:
 
         self.named = len(self.funcs)
         self.eh_functions()
+        self.climbers = climbers(self)
         self.image_end = (max(v + m for v, _, m, _, _ in self.segs) + 4095) & ~4095
         self.odd_relocs = collections.Counter()
         dyn, sec = self.elf.get_section_by_name(".dynamic"), self.elf.get_section_by_name(".dynsym")
@@ -92,51 +94,24 @@ class Lib:
             Program([self])
 
     def eh_functions(self):
-        """Exception tables list every C++ function's start and size, named or not."""
-        sec = self.elf.get_section_by_name(".eh_frame")
-        if not sec:
-            return
-        d, base, p, enc = sec.data(), self.at + sec["sh_addr"], 0, {}
-        u32 = lambda at: int.from_bytes(d[at:at + 4], "little")
-        size = {0: 8, 2: 2, 3: 4, 4: 8, 10: 2, 11: 4, 12: 8}
-        while p + 8 <= len(d) and u32(p):
-            n, body = u32(p), p + 4
-            if n == 0xffffffff:
-                return                                               # 64-bit records: not seen on Android
-            cie = u32(body)
-            if cie == 0:                                             # a CIE: how its functions' addresses are written
-                q = body + 5
-                z = d.index(0, q)
-                aug, q, e = d[q:z].decode("latin1"), z + 1, 0
-                for _ in range(3):                                   # code align, data align, return register
-                    while d[q] & 0x80:
-                        q += 1
-                    q += 1
-                if aug.startswith("z"):
-                    while d[q] & 0x80:
-                        q += 1
-                    q += 1
-                    for ch in aug[1:]:
-                        if ch == "R":
-                            e = d[q]; q += 1
-                        elif ch == "L":
-                            q += 1
-                        elif ch == "P":
-                            q += 1 + size.get(d[q] & 15, 8)
-                enc[p] = e
-            else:
-                e = enc.get(body - cie, 0)
-                k = size.get(e & 15)
-                if k:
-                    raw = d[body + 4:body + 4 + k]
-                    start = int.from_bytes(raw, "little", signed=bool(e & 8))
-                    if e & 0x70 == 0x10:
-                        start += base + body + 4
-                    length = int.from_bytes(d[body + 4 + k:body + 4 + 2 * k], "little")
-                    if start and length and length % 4 == 0:
-                        self.funcs.setdefault(start, length)
-                        self.names.setdefault(start, f"sub_{start:x}")
-            p = body + n
+        """Exception tables list every C++ function's start and size, named or not, and where its own table is"""
+        sec, self.lsda = self.elf.get_section_by_name(".eh_frame"), {}
+        for start, size, table in functions(sec.data(), self.at + sec["sh_addr"]) if sec else ():
+            self.funcs.setdefault(start, size)
+            self.names.setdefault(start, f"sub_{start:x}")
+            if table:
+                self.lsda[start] = table
+
+    def landings(self, va):
+        """Where an exception goes on in the function at va, if it comes out of a call: see throws.py"""
+        t = self.lsda.get(va)
+        for v, fs, _, _, d in self.segs if t else ():
+            if v <= t < v + fs:
+                return landings(d, t - v, v, va)
+        return ()
+
+    def needs(self, name):
+        return any(s.name == name and s["st_shndx"] == "SHN_UNDEF" for s in self.elf.get_section_by_name(".dynsym").iter_symbols())
 
     def read(self, va, n):
         for v, fs, _, _, d in self.segs:
@@ -150,7 +125,7 @@ class Lib:
     def link(self, find):
         self.relocs = self.read_relocs(find)
         self.plt = self.read_plt()
-        ours = {self.exports[n][0]: find(n, 0) for n in HOOKERS if n in self.exports}
+        ours = {self.exports[n][0]: find(n, 0) for n in HOOKERS if n in self.exports} | {a: find(n, 0) for a, n in self.climbers.items()}
         self.plt.update({k: ours.get(t, t) for k, t in self.plt.items()} | ours)
         self.relocs = [(a, ours.get(v, v)) for a, v in self.relocs]
 
@@ -254,6 +229,7 @@ class Program:
     is looked for in the libraries it depends on, nearest first, and otherwise it is an import."""
     def __init__(self, libs):
         self.libs, self.imports, index = libs, [], {}
+        self.catch = False                                           # whether what is written is C++, which can catch exceptions
         self.image_end = max(l.image_end for l in libs)              # imports get addresses after the image, 16 bytes each
         by_name = {l.soname: l for l in libs}
         self.order, seen, self.literals, self.refs = [], set(), frozenset(), []
@@ -274,7 +250,7 @@ class Program:
 
             def find(name, kind, near=near[1:]):
                 for x in near:
-                    if name in x.exports and name not in HOOKERS:
+                    if name in x.exports and name not in HOOKERS | CLIMBERS:
                         return x.exports[name][0]
                 if (name, kind) not in index:
                     index[name, kind] = len(self.imports)
@@ -305,6 +281,12 @@ class Program:
     def stretch(self, va):
         """Where the stretch of code that va is in starts and ends"""
         return next(((a, b) for a, b in self.ranges if a <= va < b), None)
+
+    def landings(self, va):
+        return next((l.landings(va) for l in self.libs if l.at <= va < l.image_end), ()) if self.catch else ()
+
+    def table(self, va):
+        return next(l.lsda[va] for l in self.libs if va in l.lsda)
 
     def can_hook(self, va):
         return any(l.hookable and l.at <= va < l.image_end for l in self.libs)
@@ -350,6 +332,19 @@ class Fn(Flow):
         self.calls, self.ends = set(), set()  # what it calls or jumps to; what it only jumps to
         self.reached(size) if loose else self.all_of(size)
         self.anywhere = "?" in self.jumps.values()
+
+    def lands(self):
+        """{address of a call: (where an exception that comes out of it goes on, what is asked of it there)}"""
+        out = {}
+        for a, b, to, ask in self.lib.landings(self.va):
+            for i in self.ins[max(a - self.va, 0) >> 2:max(b - self.va + 3, 0) >> 2]:
+                name = self.lib.import_name(i.operands[0].imm) if i.way == CALLS else None
+                if i.way >= CALLS and (not name or name in THROWS):  # what Android provides does not throw
+                    if self.va <= to < self.stop and to & 3 == 0:
+                        out[i.address] = to, ask
+                    else:
+                        self.astray += 1                             # another function's: not seen so far
+        return out
 
     # ---- operands
     def reg(self, i, r):
@@ -955,7 +950,7 @@ class Fn(Flow):
                     fkind.setdefault(r, set()).add(128)
         self.wrote, used, sp = wrote, everything & ~FLAGS, everything & SP
         into, enter = self.dirty_sets(wrote)
-        body, args, block = [], ARGS, 0
+        body, args, block, land, pads = [], ARGS, 0, self.land, {}
         for k, i in enumerate(ins):
             e = facts[k]
             t = e[2]
@@ -966,6 +961,11 @@ class Fn(Flow):
                 block = into[b]
             if k in led or anywhere:
                 body.append(f"L{i.address:x}:")
+            if i.address in land and "@GET@" in t:                   # C++ does not let its try blocks be jumped into, so each call has one
+                call, _, rest = t.partition("@GET@")
+                if i.way == CALLS_FAR:                               # { ... }
+                    call, rest = call[2:], rest[2:]
+                t = f"try {{ {call}}} catch (...) {{ goto P{pads.setdefault(land[i.address], len(pads))}; }} @GET@{rest}"
             d = block                                                # what the Ctx lacks before this, and after
             block = 0 if i.way >= CALLS else block | e[1] & args
             if "@" in t:
@@ -1005,6 +1005,8 @@ class Fn(Flow):
         out += ["  " + d for d in dec] + body
         if ins[-1].mnemonic not in ENDS and not self.loose:
             out.append(f"  guest_trap({self.end:#x}u);")
+        for (to, ask), n in pads.items():                            # as after a call: what changes is in the Ctx, x0 and x1
+            out.append(f"P{n}: guest_caught(c, {self.lib.table(self.va) if ask else 0:#x}u, {ask}); {self.get(used & 3)} goto L{to:x};")
         if anywhere:
             out += ["dispatch:", "  switch (t_br) {"]
             out += [f"    case {i.address:#x}u: goto L{i.address:x};" for i in ins]
@@ -1063,24 +1065,25 @@ def open_lib(paths, members):
     return Program(libs)
 
 
-def worker_start(path, member, literals, refs):
+def worker_start(path, member, literals, refs, catch):
     global W_LIB
     W_LIB = open_lib(path, member)
-    W_LIB.literals, W_LIB.refs = literals, refs
+    W_LIB.literals, W_LIB.refs, W_LIB.catch = literals, refs, catch
 
 
 class Done:
     """What a worker says about a function"""
-    __slots__ = "va size loose text calls why odd unknown info wrote spans long".split()
+    __slots__ = "va size loose text calls why odd unknown info wrote spans long lands astray".split()
 
 
 def one_function(va, size, loose=False, rules=None):
     d = Done()
-    d.va, d.size, d.loose, d.calls, d.why, d.odd, d.unknown, d.info, d.wrote, d.spans, d.long = va, size, loose, (), None, 0, [], None, 0, [], 0
+    d.va, d.size, d.loose, d.calls, d.why, d.odd, d.unknown, d.info, d.wrote, d.spans, d.long, d.lands, d.astray = va, size, loose, (), None, 0, [], None, 0, [], 0, 0, 0
     try:
         f = Fn(W_LIB, va, size, loose, rules)
         d.text = f.emit()
-        d.calls, d.odd, d.unknown, d.wrote, d.long = tuple(f.calls), f.odd if f.anywhere else 0, f.unknown, f.wrote & LOST, len(f.ins)
+        d.calls, d.odd, d.unknown, d.wrote, d.long, d.lands = tuple(f.calls), f.odd if f.anywhere else 0, f.unknown, f.wrote & LOST, len(f.ins), len(f.land)
+        d.astray = f.astray
         d.info, d.spans = None if rules else f.info(), f.spans() if loose else []
     except Exception as e:                                           # not only Unsupported: data taken for code can say anything
         d.why = (str(e) if isinstance(e, Unsupported) else f"{type(e).__name__} {e}").replace("\\", "").replace('"', "'")
@@ -1166,7 +1169,7 @@ def expectations(info, calls, wrote):
 
 def translate(a):
     t0, lib = time.time(), open_lib(a.lib, a.member)
-    whole = not a.o.endswith(".c")
+    whole, catch = not a.o.endswith((".c", ".cc")), not a.o.endswith(".c")
     named = by_number(lib)
     taken, lib.literals, lib.refs, sure, maybe = beside_code(lib)
     known, sure, maybe = sorted(lib.funcs), {t for t in sure if lib.in_code(t)} - lib.plt.keys(), maybe - lib.plt.keys()
@@ -1193,11 +1196,11 @@ def translate(a):
         k = bisect.bisect_right(fences, t)
         return min(lib.stretch(t)[1], fences[k] if k < len(fences) else 1 << 62) - t
 
-    done, errs, wild, partly, info, calls, wrote, jobs = {}, collections.Counter(), {}, {}, {}, {}, {}, {}
+    done, errs, wild, partly, info, calls, wrote, jobs, lands = {}, collections.Counter(), {}, {}, {}, {}, {}, {}, {}
     spans, swept, doubtful, middle, guessed = [], None, set(), set(), 0
-    pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member, lib.literals, lib.refs)) if whole else None
+    pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member, lib.literals, lib.refs, catch)) if whole else None
     if not whole:
-        worker_start(a.lib, a.member, lib.literals, lib.refs)
+        worker_start(a.lib, a.member, lib.literals, lib.refs, catch)
 
     def run(todo):
         for n, res in enumerate(pool.imap_unordered(worker, todo) if pool else map(worker, todo)):
@@ -1214,6 +1217,8 @@ def translate(a):
             partly[d.va] = d.unknown[0]
         if d.why:
             errs[d.va] = d.why
+        if d.lands or d.astray:
+            lands[d.va] = d.lands, d.astray
     cut = lambda v, n: [("each", v[k:k + n]) for k in range(0, len(v), n)]
     todo = cut([(t, room(t), True) for t in sorted((sure | pointers | new) - set(known))], 40) + cut([(t, lib.funcs[t]) for t in known], 200)
     while todo:
@@ -1263,7 +1268,9 @@ def translate(a):
     for v, fs, _, _, d in lib.segs:
         img[v:v + fs] = d[:fs]
     order, q = sorted(done), lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    head = '/* generated by recomp.py; do not edit */\n#include "guest.h"\n'
+    head = lambda protos, catch=False: ('/* generated by recomp.py; do not edit */\n' + (
+        '#include <stdint.h>\n#include <string.h>\nextern "C" {\n#include "guest.h"\nvoid guest_caught(Ctx *c, uint32_t table, uint32_t ask);\n' + protos + "}\n" if catch else
+        '#include "guest.h"\n' + protos))                             # only C++ can catch, and only what needs it is C++
     protos = "".join(f"void fn_{v:x}(Ctx *c);\n" for v in order) + "".join(f"void imp_{k}(Ctx *c);\n" for k in range(len(lib.imports)))
     tab = [f"\nconst uint32_t guest_image_size = {lib.image_end + 16 * len(lib.imports):#x}u, guest_image_bytes = {len(img):#x}u;\n"]
     if whole:
@@ -1286,25 +1293,34 @@ def translate(a):
         os.makedirs(a.o, exist_ok=True)
         put = lambda name, data: open(os.path.join(a.o, name), "wb").write(data if isinstance(data, bytes) else data.encode())
         put("image.bin", bytes(img))
-        put("tables.c", head + protos + "".join(tab))
+        put("tables.c", head(protos) + "".join(tab))
         parts = set()                                                # by address, so that a new function changes only its own part
         for p, vas in itertools.groupby(order, lambda v: v // (a.part << 10)):
-            parts.add(p)
-            text = "\n".join(done[v] for v in vas)
+            vas = list(vas)
+            text, name = "\n".join(done[v] for v in vas), f"part{p:03}.c" + "c" * any(lands.get(v, (0,))[0] for v in vas)
+            parts.add(name)
             used = sorted(set(re.findall(r"\b((?:fn|imp)_[0-9a-f]+)\(", text)))
-            put(f"part{p:03}.c", head + "".join(f"void {u}(Ctx *c);\n" for u in used) + "\n" + text)
+            put(name, head("".join(f"void {u}(Ctx *c);\n" for u in used), name.endswith("cc")) + "\n" + text)
         put("named.txt", "".join(f"{t:#x}\n" for t in sorted(named)))
         for n in os.listdir(a.o):                                    # parts left by an earlier, longer translation would be linked too
-            if re.fullmatch(r"part\d{3,}\.c", n) and int(n[4:-2]) not in parts:
+            if re.fullmatch(r"part\d{3,}\.cc?", n) and n not in parts:
                 os.remove(os.path.join(a.o, n))
         where = f"{a.o}{os.sep}: {len(parts)} parts"
     else:
         with open(a.o, "w") as o:
-            o.write(head + "\n" + protos + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
+            o.write(head(protos, catch) + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
         where = a.o
     print(f"{len(order)} functions ({len(jobs) - len(known) - (swept or 0)} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
     print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {len(wild)} functions with an unrecognised jump, "
           f"{sum(map(len, done.values())) / 2**20:.1f} MiB of C, {time.time() - t0:.0f} s")
+    if lands:
+        lost = sum(n for _, n in lands.values())
+        print(f"C++ exceptions: {len(lands)} functions go on after one, from {sum(n for n, _ in lands.values())} calls" + (f"; {lost} CALLS MORE do it in another function, and that is not done" if lost else ""))
+        for l in lib.libs:
+            named_ones = {v for v in l.climbers if l.names.get(v) in CLIMBERS}
+            told = ", ".join(f"{v:#x} {n[8:]}" for v, n in sorted(l.climbers.items()) if v not in named_ones)
+            if told or l.lsda and not l.climbers:
+                print(f"  {l.soname}: " + (f"told by their code: {told}" if told else "it throws them with another library's functions" if l.needs("_Unwind_Resume") else "NOTHING FOUND THAT THROWS THEM"))
     if named:
         print(f"the mod names {len(named)} places of the game: {len(named & lib.funcs.keys())} known functions, {len(named & done.keys() - lib.funcs.keys())} new ones; {swept} more functions in code that nothing names")
     if rules:
@@ -1393,7 +1409,7 @@ def imports(a):
     own = {s.name for l in libs.values() for s in l.elf.get_section_by_name(".dynsym").iter_symbols() if s["st_shndx"] != "SHN_UNDEF"}
     c, d = "", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime")
     for n in sorted(os.listdir(d)):
-        if n.endswith(".c"):
+        if n.endswith((".c", ".cc")):
             with open(os.path.join(d, n), encoding="utf-8") as f:
                 c += f.read()
     ready = set(re.findall(r'\{ "(\w+)", i_', c)) | set(re.findall(r"\bF\((\w+)\)", c)) | {n + x for n in re.findall(r"\bFF\((\w+)\)", c) for x in ("", "f")}

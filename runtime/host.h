@@ -21,6 +21,9 @@ extern const HostFn host_gl[] __attribute__((weak));             /* only in prog
 extern const unsigned host_gl_count __attribute__((weak));
 extern const HostFn host_sound[] __attribute__((weak));          /* only in programs that sound */
 extern const unsigned host_sound_count __attribute__((weak));
+extern const HostFn host_throw[] __attribute__((weak));          /* only in programs with C++ exceptions */
+extern const unsigned host_throw_count __attribute__((weak));
+extern uint32_t host_thrown __attribute__((weak));               /* how many there have been */
 extern const unsigned host_core_count, host_text_count, host_file_count, host_sys_count, host_zlib_count, host_threads_count;
 
 void gl_frame(uint32_t n);                                       /* after frame n, counted from 1 */

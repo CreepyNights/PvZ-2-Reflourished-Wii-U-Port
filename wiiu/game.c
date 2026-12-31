@@ -52,7 +52,8 @@ static void screen(void) {                                       /* only the mai
 static void missing(const char *name) { say("not provided: %s", name); }
 static void state_of_things(void) {
     struct mallinfo a = mallinfo();
-    say("%u MiB in use, %u frames, %u MiB read from files in %u times and %u ms", (unsigned)a.uordblks >> 20, game_frames(), (unsigned)(host_read >> 20), (unsigned)host_reads, (unsigned)(host_read_time / 1000000));
+    say("%u MiB in use, %u frames, %u MiB read from files in %u times and %u ms, %u C++ exceptions", (unsigned)a.uordblks >> 20, game_frames(),
+        (unsigned)(host_read >> 20), (unsigned)host_reads, (unsigned)(host_read_time / 1000000), (unsigned)host_thrown);
 }
 
 /* ---- crashes: the callback only takes notes and sets the broken thread aside; a thread of its own writes them */

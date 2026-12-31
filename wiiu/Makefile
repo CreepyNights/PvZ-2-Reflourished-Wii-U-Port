@@ -14,7 +14,7 @@ LIBS    := -lz -lwut -lm
 RUNTIME := guest.o imports.o libc_text.o libc_file.o libc_sys.o libz.o threads.o
 BENCH   := $(addprefix $(O)/,main.o kernels.o kernels_a64.o $(RUNTIME))
 LIBC    := $(addprefix $(O)/,libc.o libc_a64.o $(RUNTIME))
-GAME    := $(addprefix $(O)/,game_main.o game_a64.o jni.o game.o gl.o shader_text.o texels.o sound.o $(RUNTIME))
+GAME    := $(addprefix $(O)/,game_main.o game_a64.o jni.o game.o gl.o shader_text.o texels.o sound.o throw.o $(RUNTIME))
 LD      := $(CC)
 VPATH   := .:../runtime:../bench:../build:../build/libc:../build/game
 
@@ -23,6 +23,9 @@ all: ../build/a64bench.wuhb ../build/a64libc.wuhb ../build/a64game.wuhb
 $(O)/%.o: %.c ../runtime/guest.h ../runtime/host.h ../bench/kernels.h
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(O)/%.o: %.cc ../runtime/guest.h ../runtime/host.h
+	@mkdir -p $(O)
+	$(CXX) $(subst -std=gnu11,-std=gnu++17,$(CFLAGS)) -c $< -o $@
 ../build/a64bench.elf: OFILES = $(BENCH)
 ../build/a64bench.elf: $(BENCH)
 ../build/a64libc.elf: OFILES = $(LIBC)

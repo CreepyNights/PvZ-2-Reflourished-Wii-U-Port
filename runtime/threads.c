@@ -141,7 +141,7 @@ typedef struct Thread {
     Dtor *dtors;
     jmp_buf leave;
     void *host_stack;
-    uint32_t host_size;
+    uint32_t host_size, cxx[2];
     Host host;
 } Thread;
 static Lock big, files_lock, java;
@@ -156,6 +156,13 @@ void java_unlock(void) { lock_off(&java); }
 void jni_thread_end(uint32_t tls) __attribute__((weak));         /* only programs that use Java have it */
 #define ME(c) PTR(Thread, *WORD((uint32_t)(c)->tls + THREAD_AT))
 uint32_t thread_id(Ctx *c) { return ME(c)->id; }
+#ifdef __WIIU__
+/* What the console's C++ library remembers of the exceptions of each thread. Its own version of this has one
+ * place for all of them, and two threads that threw at once would spoil it. */
+#define CXX_AT OS_THREAD_SPECIFIC_13
+void *__cxa_get_globals(void) { static uint32_t others[2]; void *mine = OSGetThreadSpecific(CXX_AT); return mine ? mine : others; }
+void *__cxa_get_globals_fast(void) { return __cxa_get_globals(); }
+#endif
 
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size) {
     lock_init(&big); lock_init(&files_lock); lock_init(&java);
@@ -166,6 +173,7 @@ void threads_init(uint32_t tls, uint32_t stack, uint32_t size) {
     float_mode();
 #ifdef __WIIU__
     OSSetThreadRunQuantum(OSGetCurrentThread(), QUANTUM);
+    OSSetThreadSpecific(CXX_AT, first.cxx);
 #endif
 }
 
@@ -237,7 +245,7 @@ static void thread_run(Thread *t) {
     lock_off(&big);
 }
 #ifdef __WIIU__
-static int entry(int n, void *t) { (void)n; thread_run(t); return 0; }
+static int entry(int n, void *t) { (void)n; OSSetThreadSpecific(CXX_AT, ((Thread *)t)->cxx); thread_run(t); return 0; }
 static int host_start(Thread *t, uint32_t size) {
     t->host_stack = memalign(16, t->host_size = size);
     if (!t->host_stack || !OSCreateThread(&t->host.os, (OSThreadEntryPointFn)entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_ANY)) return 0;

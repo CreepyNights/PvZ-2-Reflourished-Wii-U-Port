@@ -36,13 +36,14 @@ build/cafeglsl/lib/libcafeglsl.a:
 wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c build/cafeglsl/lib/libcafeglsl.a
 	docker run --rm -v $(CURDIR):/src -w /src $(IMAGE) make -C wiiu
 
-# every check: about three minutes on four cores
+# every check: about four minutes on four cores
 check: test
 	python3 bench/insn.py
 	python3 bench/blind.py
 	python3 bench/fuzz.py 100
 	python3 bench/realworld.py
 	python3 bench/libctest.py
+	python3 bench/throwtest.py
 	python3 bench/jnitest.py
 	python3 bench/gametest.py
 

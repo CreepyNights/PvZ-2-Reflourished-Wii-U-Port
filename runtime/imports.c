@@ -147,7 +147,8 @@ const unsigned host_core_count = sizeof table / sizeof *table;
 void (*guest_find_import(const char *name))(Ctx *) {
     const struct { const HostFn *t; unsigned n; } all[] = {
         { host_core, host_core_count }, { host_text, host_text_count }, { host_file, host_file_count },
-        { &host_gl_count ? host_gl : 0, &host_gl_count ? host_gl_count : 0 }, { &host_sound_count ? host_sound : 0, &host_sound_count ? host_sound_count : 0 }, { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
+        { &host_gl_count ? host_gl : 0, &host_gl_count ? host_gl_count : 0 }, { &host_sound_count ? host_sound : 0, &host_sound_count ? host_sound_count : 0 },
+        { &host_throw_count ? host_throw : 0, &host_throw_count ? host_throw_count : 0 }, { host_sys, host_sys_count }, { host_zlib, host_zlib_count }, { host_threads, host_threads_count } };
     for (unsigned a = 0; a < sizeof all / sizeof *all; a++)
         for (unsigned k = 0; k < all[a].n; k++) if (!strcmp(all[a].t[k].name, name)) return all[a].t[k].fn;
     return 0;

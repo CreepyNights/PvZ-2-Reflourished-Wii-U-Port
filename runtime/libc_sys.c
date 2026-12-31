@@ -142,6 +142,7 @@ I(sysconf) {                                                         /* Android'
     default: host_errno_linux(22); RETL(-1);
     }
 }
+I(__system_property_get) { stu8(X(1), 0); RETI(0); }             /* what the phone is: nothing known */
 I(getauxval) { RET(X(0) == 16 ? 3 : X(0) == 6 ? 4096 : 0); }         /* floating point and vectors; no crypto */
 static uint64_t seed;
 static uint32_t noise(void) {                                        /* splitmix64 from the clock: not for secrets */
@@ -223,7 +224,7 @@ const HostFn host_sys[] = {
     F(gmtime_r), F(gmtime), { "localtime_r", i_gmtime_r }, { "localtime", i_gmtime }, F(timegm), { "mktime", i_timegm }, F(strftime), { "strftime_l", i_strftime }, F(ctime),
     F(getenv), F(setenv), F(unsetenv), F(setlocale), F(newlocale), { "uselocale", i_newlocale }, { "freelocale", i_nothing }, F(localeconv),
     F(__android_log_print), F(__android_log_write), F(syslog), { "openlog", i_nothing }, { "closelog", i_nothing }, F(android_set_abort_message),
-    F(raise), F(exit), F(_exit), F(getpid), F(getppid), F(sysconf), F(getauxval), { "__getauxval", i_getauxval }, { "__errno_location", i___errno }, F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
+    F(raise), F(exit), F(_exit), F(getpid), F(getppid), F(sysconf), F(getauxval), F(__system_property_get), { "__getauxval", i_getauxval }, { "__errno_location", i___errno }, F(getentropy), F(srand), F(rand), F(syscall), F(prctl), F(gethostname),
     F(select), F(poll), F(__FD_SET_chk), F(__FD_ISSET_chk), F(dlerror), F(gai_strerror), F(getaddrinfo), { "getnameinfo", i_getaddrinfo }, { "freeaddrinfo", i_nothing },
     ZERO(geteuid), ZERO(getpwnam), ZERO(getpwuid), ZERO(getpwuid_r), ZERO(getgrgid), ZERO(getgrnam), ZERO(gethostbyname), ZERO(if_nametoindex),
     ZERO(inet_pton), ZERO(inet_ntop), F(dlopen), F(dlsym), ZERO(dlclose), F(dl_iterate_phdr), ZERO(signal), ZERO(sigaction), ZERO(sigprocmask), ZERO(sigfillset), ZERO(sigdelset),

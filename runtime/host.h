@@ -46,6 +46,8 @@ int errno_linux(int host);                                       /* the numbers 
 #define host_errno(e) host_errno_linux(errno_linux(e))
 uint32_t host_data(const char *name);                            /* variables the guest imports; 0: unknown */
 extern char guest_root[256];                                     /* the folder that is the guest's "/" */
+extern void (*host_halt)(void);                                  /* what a thread does after a fatal error; NULL: abort */
+void guest_where(uint32_t pc, uint32_t sp);                      /* says which guest functions a PowerPC stack is in */
 int host_path(char *out, uint32_t size, const char *guest);      /* 0: too long */
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size);
 uint32_t thread_id(Ctx *c);

@@ -102,8 +102,8 @@ I(longjmp) {
     __builtin_longjmp(PTR(void *, j), 1);
 }
 I(setjmp) { (void)c; guest_stop("setjmp through a pointer or a jump"); }
-/* int A64HookFunction(function, replacement, &original), void *A64HookFunctionV(function, replacement, room, size) */
-I(A64HookFunction) { uint32_t to = X(2), at = guest_hook(X(0), X(1)); if (to && at) stu64(to, at); RET(at != 0); }
+/* int A64HookFunction(function, replacement, &original), 0 when done, void *A64HookFunctionV(function, replacement, room, size) */
+I(A64HookFunction) { uint32_t to = X(2), at = guest_hook(X(0), X(1)); if (to) stu64(to, at ? at : X(0)); RET(!at); }
 I(A64HookFunctionV) { RET(guest_hook(X(0), X(1))); }
 I(abort) { (void)c; guest_stop("the guest called abort"); }
 I(stack_chk) { (void)c; guest_stop("the guest's stack was overwritten"); }

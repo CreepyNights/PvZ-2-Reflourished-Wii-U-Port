@@ -36,11 +36,57 @@ static int absolute(char *out, uint32_t size, const char *p) {
     out[n] = 0;
     return 1;
 }
+/* What Android's kernel tells through files is written to real ones when the guest first asks. The mod finds
+ * the game in memory with /proc/self/maps; with a wrong or no answer it calls addresses that are nobody's. */
+static int made_up(FILE *f, const char *p) {                         /* f NULL: only whether there is such a file */
+    const char *own = !strncmp(p, "/proc/", 6) ? strchr(p + 6, '/') : 0;   /* /proc/self or /proc/<number> */
+    if (own && !strcmp(own, "/maps")) {
+        for (uint32_t k = 0; f && k < guest_lib_count; k++) fprintf(f, "%x-%x r-xp 00000000 fd:00 %u /data/app/game/lib/arm64/%s\n",
+            (unsigned)(guest_base + guest_libs[k].start), (unsigned)(guest_base + guest_libs[k].end), 4000 + (unsigned)k, guest_libs[k].name);
+    } else if (own && !strcmp(own, "/status")) {
+        if (f) fputs("Name:\tapp_process64\nState:\tR (running)\nTgid:\t1000\nPid:\t1000\nPPid:\t1\nUid:\t10001\t10001\t10001\t10001\nTracerPid:\t0\nThreads:\t8\nVmRSS:\t  300000 kB\n", f);
+    } else if (!strcmp(p, "/proc/cpuinfo")) {
+        for (int k = 0; f && k < 3; k++) fprintf(f, "processor\t: %d\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 0\n\n", k);
+    } else if (!strcmp(p, "/proc/meminfo")) {
+        if (f) fputs("MemTotal:        1048576 kB\nMemFree:          524288 kB\nMemAvailable:     524288 kB\n", f);
+    } else if (!strncmp(p, "/sys/devices/system/cpu/", 24) && (!strcmp(p + 24, "present") || !strcmp(p + 24, "possible") || !strcmp(p + 24, "online"))) {
+        if (f) fputs("0-2\n", f);
+    } else if (!strcmp(p, "/dev/urandom") || !strcmp(p, "/dev/random")) {
+        uint64_t z = guest_ticks();
+        for (int k = 0; f && k < 512; k++) { z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull + 0x9e3779b97f4a7c15ull; z ^= z >> 27; fwrite(&z, 1, 8, f); }
+    } else return !strcmp(p, "/dev/null");
+    return 1;
+}
+static void make_up(char *out, uint32_t root) {
+    static uint32_t done[16], count;
+    const char *p = out + root;
+    if ((strncmp(p, "/proc/", 6) && strncmp(p, "/sys/", 5) && strncmp(p, "/dev/", 5)) || !made_up(0, p)) return;
+    uint32_t h = 5381;
+    for (const char *q = p; *q; q++) h = h * 33 + (uint8_t)*q;
+    host_lock();
+    uint32_t k = 0;
+    while (k < count && done[k] != h) k++;
+    if (k == count) {                                                /* once in each run: another thread may be reading it */
+        for (char *q = out + root + 1; (q = strchr(q, '/')); *q++ = '/') { *q = 0; mkdir(out, 0777); }
+        FILE *f = fopen(out, "wb");
+        if (f) { made_up(f, p); fclose(f); if (count < 16) done[count++] = h; }
+        else host_sayf("could not write %s", out);
+    }
+    host_unlock();
+}
 int host_path(char *out, uint32_t size, const char *guest) {
     uint32_t n = (uint32_t)strlen(guest_root);
     if (n + 2 > size) return 0;
     memcpy(out, guest_root, n);
-    return absolute(out + n, size - n, guest);
+    if (!absolute(out + n, size - n, guest)) return 0;
+    make_up(out, n);
+    return 1;
+}
+static void not_there(const char *guest) {                           /* the first files not found: what is missing on the card */
+    static uint32_t n;
+    int e = errno;
+    if (e == ENOENT && __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 60) host_sayf("no file %s", guest);
+    errno = e;
 }
 #define PATH(name, arg) char name[768]; \
     if (!S(arg)[0]) FAIL(2); \
@@ -81,7 +127,7 @@ static uint32_t file_add(FILE *f) {
 }
 static uint32_t file_new(FILE *f) { host_lock(); uint32_t a = file_add(f); host_unlock(); return a; }
 static void opened(Ctx *c, FILE *f) { uint32_t a = file_new(f); if (!a) host_errno(errno); RET(a); }
-I(fopen) { PATH0(p, 0) opened(c, fopen(p, S(1))); }
+I(fopen) { PATH0(p, 0) FILE *f = fopen(p, S(1)); if (!f) not_there(S(0)); opened(c, f); }
 I(fdopen) { opened(c, fdopen((int)X(0), S(1))); }
 I(fclose) {
     FILE *f = file(X(0));
@@ -142,7 +188,9 @@ I(open) {
     PATH(p, 0);
     struct stat st;
     if (X(1) & 040000 && stat(p, &st) == 0 && !S_ISDIR(st.st_mode)) FAIL(20);
-    DONE(open(p, flags(X(1)), X(1) & 0100 ? (int)(X(2) & 0777) : 0));
+    int d = open(p, flags(X(1)), X(1) & 0100 ? (int)(X(2) & 0777) : 0);
+    if (d < 0) not_there(S(0));
+    DONE(d);
 }
 I(close) { DONE(close((int)X(0))); }
 static uint32_t count(uint64_t n) { return n > 0x7ffff000 ? 0x7ffff000 : (uint32_t)n; }

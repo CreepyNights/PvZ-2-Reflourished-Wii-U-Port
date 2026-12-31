@@ -10,7 +10,22 @@ extern void note(const char *, long);
 static int (*original)(int);
 __attribute__((visibility("default"), noinline)) int A64HookFunction(void *f, void *by, void **old) { __asm__ volatile("" : : "r"(f), "r"(by)); *old = 0; return 0; }
 static int more(int n) { return original(n) * 10; }
-__attribute__((constructor)) static void start(void) { note("mod constructor", 0); A64HookFunction(damage, more, (void **)&original); }
+extern void *fopen(const char *, const char *);
+extern char *fgets(char *, int, void *), *strstr(const char *, const char *);
+extern unsigned long strtoul(const char *, char **, int);
+extern int fclose(void *);
+extern int dl_iterate_phdr(int (*)(void **, unsigned long, void *), void *);
+static int base_of(void **info, unsigned long n, void *to) { if (strstr(info[1], "libPVZ2.so")) *(void **)to = info[0]; return 0; }
+__attribute__((constructor)) static void start(void) {               /* like the real one, it looks for the game in memory */
+    char line[512];
+    unsigned long base = 0;
+    void *f = fopen("/proc/self/maps", "r"), *really = 0;
+    while (f && fgets(line, sizeof line, f)) if (strstr(line, "libPVZ2.so")) { base = strtoul(line, 0, 16); break; }
+    if (f) fclose(f);
+    dl_iterate_phdr(base_of, &really);
+    note("mod constructor", !base || base != (unsigned long)really);
+    if (A64HookFunction((void *)(base + ((char *)damage - (char *)really)), more, (void **)&original)) note("not replaced", 1);
+}
 #else
 #include <jni.h>
 #define E (*e)->

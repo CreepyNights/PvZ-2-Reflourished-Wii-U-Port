@@ -1,6 +1,8 @@
 /* Starts the game on the console: its files are in the folder pvz2 of the SD card, and what happens is
  * written on the screen and in pvz2.txt. Until there are graphics, the screen only shows that text. */
 #include "game.h"
+#include "host.h"
+#include <coreinit/exception.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -49,6 +51,42 @@ static void screen(void) {
 }
 static void missing(const char *name) { say("not provided: %s", name); }
 
+/* ---- crashes: the callback only takes notes and sets the broken thread aside; a thread of its own writes them */
+static struct { const char *what; uint32_t pc, lr, sp, at; } crash;
+static OSThread reporter;
+static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
+static void halted(void) {
+    say("the game has stopped: press HOME to leave");
+    for (;;) OSSleepTicks(OSMillisecondsToTicks(1000));
+}
+static int report(int n, void *p) {
+    (void)n; (void)p;
+    say("crash: %s at %#x (from %#x), address %#x", crash.what, (unsigned)crash.pc, (unsigned)crash.lr, (unsigned)crash.at);
+    guest_where(crash.pc, 0);
+    guest_where(crash.lr, crash.sp);
+    say("the game has stopped: press HOME to leave");
+    return 0;
+}
+static BOOL crashed(const char *what, OSContext *o) {
+    if (!crash.what) {
+        crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar;
+        OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
+        OSResumeThread(&reporter);
+    }
+    OSSuspendThread((OSThread *)o);
+    return TRUE;
+}
+static BOOL crash_data(OSContext *o) { return crashed("data", o); }
+static BOOL crash_code(OSContext *o) { return crashed("code", o); }
+static BOOL crash_program(OSContext *o) { return crashed("instruction", o); }
+static BOOL crash_align(OSContext *o) { return crashed("alignment", o); }
+static void watch(void) {
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI, crash_data);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, crash_code);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, crash_program);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ALIGNMENT, crash_align);
+}
+
 static volatile int state;                                       /* 1 started, 2 could not */
 static int starting(int n, void *p) {
     static const GameHost host = { .width = 1280, .height = 720 };
@@ -90,6 +128,8 @@ int main(void) {
     say("PvZ2 Reflourished on the Wii U: the start");
     if (!writes) say("the SD card cannot be written");
     host_say = line;
+    host_halt = halted;
+    watch();
     static OSThread th;
     uint32_t size = 8u << 20;                                    /* recompiled code uses more stack than the original */
     void *stack = memalign(16, size);

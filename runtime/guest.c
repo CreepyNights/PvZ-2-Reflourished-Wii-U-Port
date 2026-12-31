@@ -56,9 +56,47 @@ int stx64(uint32_t a, uint64_t want, uint64_t v) {
     return ok;
 }
 
+/* ---- what to say when something goes wrong: addresses as library+offset, which is how the original's tools name them */
+void (*host_halt)(void);
+static const char *place(char *s, uint32_t n, uint32_t va) {
+    for (const GuestLib *l = guest_libs; l < guest_libs + guest_lib_count; l++) if (va >= l->start && va < l->end) { snprintf(s, n, "%s+%#x", l->name, (unsigned)(va - l->start)); return s; }
+    snprintf(s, n, "%#x, outside the game", (unsigned)(guest_base + va));
+    return s;
+}
+static const GuestFn *translated(uint32_t at) {                  /* whose PowerPC code this is; NULL: the host's */
+    const GuestFn *f = 0;
+    for (uint32_t i = 0; i < guest_fn_count; i++) {
+        uint32_t a = (uint32_t)(uintptr_t)guest_fns[i].fn;
+        if (a <= at && at - a < 1u << 20 && (!f || a > (uint32_t)(uintptr_t)f->fn)) f = &guest_fns[i];
+    }
+    return f;
+}
+void guest_where(uint32_t pc, uint32_t sp) {
+    char s[120];
+    uint32_t last = 0;
+    for (int n = 0, all = 0; n < 24 && all < 200; all++) {
+        const GuestFn *f = translated(pc);
+        if (f && f->va != last) { last = f->va; n++; host_sayf("  in %s %s", place(s, sizeof s, f->va), f->name ? f->name : ""); }
+#if defined __powerpc__ || defined __PPC__
+        if (!sp || sp & 3) break;
+        uint32_t up = *PTR(uint32_t, sp);                        /* each frame begins with the address of its caller's, which keeps where to return */
+        if (up <= sp || up - sp > 16u << 20 || up & 3) break;
+        sp = up; pc = PTR(uint32_t, up)[1] - 4;
+#else
+        (void)sp;
+        break;
+#endif
+    }
+}
+static void __attribute__((noreturn)) halt(void) {
+    guest_where(0, (uint32_t)(uintptr_t)__builtin_frame_address(0));
+    if (host_halt) host_halt();
+    abort();
+}
+
 void guest_stop(const char *why) {
     host_sayf("guest stopped: %s", why);
-    abort();
+    halt();
 }
 
 void guest_import(Ctx *c, uint32_t k) {
@@ -91,9 +129,10 @@ static struct { uint32_t va, to; } hooks[HOOKS];
 static uint32_t hook_count;
 uint32_t guest_hook(uint32_t site, uint32_t to) {
     uint32_t va = site - guest_base, k = 0;
-    if (va >= guest_image_size || va & 3 || !guest_table[va >> 2]) { host_sayf("hook at %#x: no function starts there", (unsigned)va); return 0; }
+    if (va >= guest_image_size || va & 3 || !guest_table[va >> 2]) { char s[120]; host_sayf("not replaced: %s: no function starts there", place(s, sizeof s, va)); return 0; }
     while (k < hook_count && hooks[k].va != va) k++;
     if (k == HOOKS) guest_stop("too many replaced functions");
+    if (!hook_count) { char s[120]; host_sayf("the first replaced function: %s", place(s, sizeof s, va)); }
     hooks[k].va = va; hooks[k].to = to;
     if (k == hook_count) hook_count++;
     guest_hooks[va >> 2 & 0xffff] = 1;
@@ -110,7 +149,11 @@ int guest_hooked(Ctx *c, uint32_t va) {
 }
 void guest_call_other(Ctx *c, uint32_t va) {
     uint32_t k = (va - ORIGINALS) / 4;
-    if (va < ORIGINALS || va & 3 || k >= hook_count) guest_trap(va);
+    if (va < ORIGINALS || va & 3 || k >= hook_count) {
+        char s[120];
+        host_sayf("guest stopped: a call to %s: no function starts there", place(s, sizeof s, va));
+        halt();
+    }
     *PTR(uint32_t, (uint32_t)c->tls + SKIP_AT) = hooks[k].va;
     guest_table[hooks[k].va >> 2](c);
 }
@@ -122,8 +165,9 @@ uint64_t guest_ticks(void) {
 }
 
 void guest_trap(uint32_t va) {
-    host_sayf("guest trap at %#x", (unsigned)va);
-    abort();
+    char s[120];
+    host_sayf("guest stopped: a trap in %s", place(s, sizeof s, va));
+    halt();
 }
 
 uint32_t guest_alloc(uint32_t size) {

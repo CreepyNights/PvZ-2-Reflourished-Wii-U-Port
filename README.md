@@ -33,6 +33,17 @@ las funciones de texto, archivos, fechas, compresión e hilos; su resultado qued
 Para el juego, la SD llevará `pvz2/sdcard/Android/obb/com.ea.game.pvz2_rfl/` con el `.obb`. Las partidas
 quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt`.
 
+### Compilar el juego entero
+
+Con [devkitPro](https://devkitpro.org/wiki/Getting_Started) instalado ("Wii U Development") y, en su ventana
+MSys2, `pacman -S --needed wiiu-dev ppc-zlib`:
+
+    python recomp/recomp.py translate juego.apk -o out/pvz2
+    python recomp/build.py out/pvz2           # out/pvz2/pvz2-reflourished.wuhb
+
+Se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
+resultado contiene código del juego: es para tu consola, no para compartir.
+
 ## Medido
 
 - Los seis kernels dan el mismo resultado que el código nativo en PowerPC big-endian emulado.
@@ -47,6 +58,10 @@ quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
 - `python3 bench/insn.py` compara 1501 formas de instrucción, una a una, con un ARM64 emulado.
+- Un programa de 11 librerías del tamaño del juego (OpenCV, FreeType y otras: 454 MiB de C) se compila con
+  `build.py` en unos 20 minutos con 4 núcleos. Son 111 MiB de código y constantes, en un `.wuhb` de 72 MiB. En Cemu
+  arranca y FreeType, al final del todo, dibuja las mismas 584 letras que en el PC, pero solo con
+  `--force-interpreter`: con el recompilador de Cemu se cierra. Aún no se ha probado en una consola.
 - `make count` cuenta las instrucciones ejecutadas por cada kernel, nativo y recompilado.
 - Una app de Wii U dispone de 224 MiB para código. Una librería de 27 MiB (OpenCV) se traduce entera en
   96 s; en una muestra de sus archivos, el compilador de Wii U da 4,0 veces el tamaño con `-O2` y 3,6 con
@@ -72,7 +87,7 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Enlazar una librería tan grande: los saltos de PowerPC alcanzan 32 MiB.
+1. Arrancar el juego real en la consola y corregir lo que falle.
 2. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`.
 3. Las funciones que no estén ni en los símbolos ni en las tablas de excepciones (`.eh_frame`).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp` y Java (JNI). Los

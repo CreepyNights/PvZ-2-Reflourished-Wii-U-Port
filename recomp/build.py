@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Compiles a translated game for the Wii U: folder of C files -> .wuhb
+
+  build.py out/pvz2                 needs devkitPro with devkitPPC, wut and ppc-zlib
+  build.py out/pvz2 --jobs 4        fewer at a time, to keep using the computer
+
+It can be stopped and started again: what is already compiled is kept in out/pvz2/obj."""
+import argparse, concurrent.futures as cf, glob, hashlib, os, re, subprocess, sys, threading, time
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = ".exe" if os.name == "nt" else ""
+RUNTIME = ["guest", "imports", "libc_text", "libc_file", "libc_sys", "libz", "threads", "jni", "game", "gl_none"]
+FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
+unix = lambda p: p.replace("\\", "/")                                # what every tool of devkitPro takes, on Windows too
+
+
+def memory():
+    """GiB in this computer; None if it does not say"""
+    try:
+        if os.name == "nt":
+            import ctypes
+            class Status(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in ("total", "free", "a", "b", "c", "d", "e")]
+            s = Status(size=ctypes.sizeof(Status))
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s))
+            return s.total / 2**30
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def find():
+    """The folder of devkitPro. Its installer sets DEVKITPRO, but on Windows to a path only its own shell knows."""
+    for d in (os.environ.get("DEVKITPRO"), "C:/devkitPro", "D:/devkitPro", "/opt/devkitpro"):
+        if d and os.path.isfile(f"{d}/devkitPPC/bin/powerpc-eabi-gcc{EXE}"):
+            d = unix(os.path.abspath(d))
+            break
+    else:
+        sys.exit("devkitPro (with devkitPPC) is not installed here: https://devkitpro.org/wiki/Getting_Started")
+    for f, name in ((f"{d}/wut/share/wut.specs", "wut"), (f"{d}/portlibs/ppc/lib/libz.a", "ppc-zlib"), (f"{d}/tools/bin/elf2rpl{EXE}", "wut-tools")):
+        if not os.path.isfile(f):
+            sys.exit(f"devkitPro is there, but not {name}. In its own shell (devkitPro MSys2): pacman -S --needed wiiu-dev ppc-zlib")
+    return d
+
+
+def scripts(d, obj):
+    """wut's linker script and specs, changed for more than 32 MiB of code. The linker puts the jumps that reach farther after
+    a file's piece of a section; .init and .fini are one function made of pieces, so a jump would land in the middle of it and
+    be run again and again. Here everything those two call is beside them, and no such jump is needed."""
+    ld, specs = (open(f"{d}/wut/share/{n}", encoding="utf-8").read() for n in ("wut.ld", "wut.specs"))
+    init, fini = "KEEP (*(SORT_NONE(.init)))", "KEEP (*(SORT_NONE(.fini)))"
+    if ld.count(init) != 1 or ld.count(fini) != 1 or specs.count("%:getenv(DEVKITPRO /wut/share/wut.ld)") != 1:
+        sys.exit("This version of wut is not the one build.py knows (1.9.2)")
+    near = " ".join(f"*{n}(.text .text.*)" for n in ("crtbegin.o", "crtbegin?.o", "crtend.o", "crtend?.o", "crti.o", "crtn.o"))
+    ld = ld.replace(fini, "").replace(init, f"{init}\n      {fini}\n      {near}")
+    for name, text in (("game.ld", ld), ("game.specs", specs.replace("%:getenv(DEVKITPRO /wut/share/wut.ld)", "game.ld"))):
+        with open(f"{obj}/{name}", "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("folder"); p.add_argument("--jobs", type=int); p.add_argument("-O", dest="opt", default="s", help="0 to 3, or s (small, the default)")
+    p.add_argument("--main", default=f"{ROOT}/wiiu/game.c", help=argparse.SUPPRESS); p.add_argument("--name", default="PvZ2 Reflourished")
+    a = p.parse_args()
+    src = unix(os.path.abspath(a.folder))
+    if not os.path.isfile(f"{src}/tables.c"):
+        sys.exit(f"{a.folder}: there is no translation there. First: recomp.py translate <apk> -o {a.folder}")
+    d, gib, cores = find(), memory(), os.cpu_count() or 2
+    jobs = a.jobs or max(1, min(cores, int((gib or 8) - 2) if (gib or 8) > 3 else 1))
+    gcc = f"{d}/devkitPPC/bin/powerpc-eabi-gcc{EXE}"
+    env = dict(os.environ, DEVKITPRO=d, DEVKITPPC=f"{d}/devkitPPC")
+    env["PATH"] = os.pathsep.join([f"{d}/devkitPPC/bin", f"{d}/tools/bin"] + ([f"{d}/msys2/usr/bin"] if os.name == "nt" else []) + [env.get("PATH", "")])
+
+    def sh(*c, cwd=None):
+        r = subprocess.run(c, capture_output=True, text=True, errors="replace", env=env, cwd=cwd)
+        if r.returncode:
+            raise RuntimeError(f"{os.path.basename(c[0])} failed ({r.returncode})\n{(r.stdout + r.stderr)[:3000]}")
+        return r.stdout
+
+    obj = f"{src}/obj"
+    os.makedirs(obj, exist_ok=True)
+    version = sh(gcc, "--version").splitlines()[0]
+    read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
+    guest = read(f"{ROOT}/runtime/guest.h")
+    heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h")))
+    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c")) + [f"{src}/tables.c", a.main] + [f"{ROOT}/runtime/{n}.c" for n in RUNTIME]
+    plan = []
+    for u in map(unix, units):
+        name, mine = os.path.basename(u), u.startswith(src + "/")
+        part = name.startswith("part") and mine
+        cc = [gcc, *FLAGS, f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w", f"-I{unix(ROOT)}/runtime", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
+        h = hashlib.sha256(repr((version, cc[1:-3])).encode() + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
+        if name == "tables.c":
+            h.update(open(f"{src}/image.bin", "rb").read())
+        plan.append((u, cc, f"{obj}/{name[:-2] if mine else 'own_' + name[:-2]}.{h.hexdigest()[:12]}.o", os.path.getsize(u)))
+    todo = [x for x in plan if not os.path.exists(x[2])]
+    total, did, t0, lock = sum(x[3] for x in todo) or 1, [0, 0], time.time(), threading.Lock()
+    print(f"{len(plan)} files, {len(todo)} to compile, {jobs} at a time" + (" (Ctrl+C stops; the same command goes on)" if todo else ""), flush=True)
+    stop = threading.Event()
+
+    def compile(x):
+        if stop.is_set():
+            return
+        u, cc, o, size = x
+        sh(*cc, "-c", u, "-o", o + ".tmp", cwd=src)
+        os.replace(o + ".tmp", o)
+        with lock:
+            did[0] += 1; did[1] += size
+            t = time.time() - t0
+            print(f"\r{did[0]} of {len(todo)}, {did[1] * 100 // total} %, {t / 60:.0f} min, about {t / did[1] * (total - did[1]) / 60:.0f} left   ", end="", flush=True)
+
+    ex = cf.ThreadPoolExecutor(jobs)
+    try:
+        for f in cf.as_completed([ex.submit(compile, x) for x in sorted(todo, key=lambda x: -x[3])]):
+            f.result()
+    except (RuntimeError, KeyboardInterrupt) as e:
+        stop.set()
+        ex.shutdown(cancel_futures=True)
+        sys.exit(f"\n{str(e) or 'stopped; the same command goes on from here'}")
+    keep = {os.path.basename(x[2]) for x in plan}
+    for n in os.listdir(obj):                                        # objects of earlier versions of the same files
+        if re.fullmatch(r"\w+\.[0-9a-f]{12}\.o(\.tmp)?", n) and n not in keep:
+            os.remove(f"{obj}/{n}")
+
+    out, t = f"{src}/{re.sub('[^a-z0-9]+', '-', a.name.lower())}", time.time()
+    print(("\n" if todo else "") + "linking...", flush=True)
+    with open(f"{obj}/link.rsp", "w", encoding="utf-8") as f:        # too long for a command line
+        f.write("\n".join(os.path.basename(x[2]) for x in sorted(plan, key=lambda x: os.path.basename(x[2]).startswith(("part", "tables")))))
+    scripts(d, obj)
+    try:
+        sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "@link.rsp",
+           f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", "-lz", "-lwut", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
+        size = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", f"{out}.elf").splitlines()[1].split()
+        sh(f"{d}/tools/bin/elf2rpl{EXE}", f"{out}.elf", f"{out}.rpx")
+        sh(f"{d}/tools/bin/wuhbtool{EXE}", f"{out}.rpx", f"{out}.wuhb", "--name", a.name, "--short-name", a.name, "--author", "homebrew")
+    except RuntimeError as e:
+        sys.exit(str(e))
+    os.remove(f"{out}.elf")
+    print(f"{out}.wuhb: {os.path.getsize(out + '.wuhb') / 2**20:.0f} MiB; in memory, {int(size[0]) / 2**20:.0f} MiB of code and constants; linked in {time.time() - t:.0f} s")
+
+
+if __name__ == "__main__":
+    main()

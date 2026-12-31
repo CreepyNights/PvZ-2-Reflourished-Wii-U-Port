@@ -328,6 +328,7 @@ class Fn:
         self.fkind = {}                       # FP register -> widths this function uses it with
         self.flag = None                      # (kind, width) of the last flag setter in this block
         self.calls = set()
+        self.odd = []                         # why a jump was not recognised
         self.jumps = {i.address: self.jump(k) for k, i in enumerate(self.ins) if i.mnemonic == "br"}
         self.anywhere = "?" in self.jumps.values()
 
@@ -384,20 +385,28 @@ class Fn:
             idx, limit = self.num(ld, ld.operands[-1].mem.index), None
             for b in range(e - 1, max(e - 40, -1), -1):
                 c = self.ins[b]
-                if c.mnemonic == "cmp" and c.operands[1].type == OP_IMM and self.num(c, c.operands[0].reg) == idx:
-                    limit = c.operands[1].imm + 1
+                if c.mnemonic == "cmp" and c.operands[1].type == OP_IMM and self.num(c, c.operands[0].reg) == idx and \
+                        next((x.mnemonic for x in self.ins[b + 1:e + 1] if x.mnemonic.startswith("b.")), "") in ("b.hi", "b.ls", "b.hs", "b.lo"):
+                    limit = c.operands[1].imm + 1                    # one more than there is after b.hs or b.lo
+                    strict = next(x.mnemonic for x in self.ins[b + 1:] if x.mnemonic.startswith("b.")) in ("b.hi", "b.ls")
+                    limit -= not strict
                     break
-            out = []
-            for n in range(limit or 4096):                           # no limit in sight: every entry that fits, which only adds cases
+            out, whole = [], True
+            for n in range(4096):                                    # past the limit, every entry that fits: it only adds cases
                 try:
                     t = base + (int.from_bytes(self.lib.read(table + n * size, size), "little", signed=signed) << shift)
                 except ValueError:
                     break
+                if t == self.end:                                    # a case the compiler knew impossible: nothing there
+                    continue
                 if not self.va <= t < self.end or t & 3:
+                    whole = n >= (limit or 0)
                     break
                 out.append(t)
-            if out and len(out) == (limit or len(out)):                          # else not the table it seemed: stay safe
+            if out and whole:                                        # else not the table it seemed: stay safe
                 return sorted(set(out))
+            self.odd.append(f"entry {n} of {limit} leads to {t - self.va:+#x} in {self.end - self.va:#x}")
+        self.odd = self.odd or [" ".join(x.mnemonic for x in self.ins[max(0, k - 9):k + 1])]
         return "?"
 
     def targets(self, i):
@@ -1054,7 +1063,7 @@ def worker(jobs):
     for va, size in jobs:
         try:
             f = Fn(W_LIB, W_MD, va, size)
-            out.append((va, f.emit(), f.calls, None, f.anywhere))
+            out.append((va, f.emit(), f.calls, None, f.odd if f.anywhere else 0))
         except Unsupported as e:
             why = str(e).replace("\\", "").replace('"', "'")
             out.append((va, f'void fn_{va:x}(Ctx *c) {{ (void)c; guest_stop("{W_LIB.names.get(va, hex(va))}: {why}"); }}\n', set(), why, False))
@@ -1089,7 +1098,7 @@ def translate(a):
     whole = not a.o.endswith(".c")
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
     md.detail = True
-    done, errs, guessed, wild = {}, collections.Counter(), 0, 0
+    done, errs, guessed, wild = {}, collections.Counter(), 0, []
     pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
     todo = dict(lib.funcs)
     pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member)) if whole else None
@@ -1102,7 +1111,8 @@ def translate(a):
             for va, text, calls, why, any_ in res:
                 done[va] = text
                 wanted |= calls
-                wild += any_
+                if any_:
+                    wild.append((va, any_[0]))
                 if why:
                     errs[va] = why
             if whole and sys.stderr.isatty():
@@ -1166,8 +1176,13 @@ def translate(a):
             o.write(head + "\n" + protos + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
         where = a.o
     print(f"{len(order)} functions ({guessed} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
-    print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {wild} functions with an unrecognised jump, "
+    print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {len(wild)} functions with an unrecognised jump, "
           f"{sum(map(len, done.values())) / 2**20:.1f} MiB of C, {time.time() - t0:.0f} s")
+    shapes = collections.defaultdict(list)
+    for va, why in wild:
+        shapes[re.sub(r"0x[0-9a-f]+|\b\d+\b", "N", why)].append((va, why))
+    for s in sorted(shapes.values(), key=len, reverse=True)[:6] if whole else ():
+        print(f"  jump, {len(s)} like {s[0][0]:#x}: {s[0][1]}")
     if lib.odd_relocs:
         print("relocation types not handled:", dict(lib.odd_relocs))
     for va, why in sorted(errs.items())[:a.top if whole else None]:

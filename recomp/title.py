@@ -74,7 +74,7 @@ def picture(w, h, depth, back):
 
 
 def java():
-    names = [shutil.which("java")] + [f"{os.environ['JAVA_HOME']}/bin/java{build.EXE}"] * ("JAVA_HOME" in os.environ)
+    names = [shutil.which("java"), f"{os.environ.get('JAVA_HOME', '')}/bin/java{build.EXE}"]
     for root in ("C:/Program Files", "C:/Program Files (x86)"):
         names += sorted(glob.glob(f"{root}/*/*/bin/java.exe"), reverse=True)
     for n in names:

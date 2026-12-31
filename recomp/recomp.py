@@ -13,7 +13,7 @@ in runtime/guest.h. Guest pointers are 64-bit values holding a 32-bit host addre
 A function with an instruction the translator does not know becomes a stub that stops the program and
 says which one: never a silent guess.
 """
-import argparse, bisect, collections, io, multiprocessing, os, re, sys, time, zipfile
+import argparse, bisect, collections, io, itertools, multiprocessing, os, re, struct, sys, time, zipfile
 try:
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     from capstone import arm64_const as A
@@ -1070,14 +1070,15 @@ def worker(jobs):
     return out
 
 
-def extent(lib, md, t, starts):
+def extent(lib, md, t, starts, funcs=None):
     """Where code reached at t ends: hand-written assembly and shared tails are in no table."""
+    funcs = lib.funcs if funcs is None else funcs
     k = bisect.bisect_right(starts, t) - 1
     end = next((s["sh_addr"] + s["sh_size"] for s in lib.code if s["sh_addr"] <= t < s["sh_addr"] + s["sh_size"]), None)
     if end is None:
         return None
-    if k >= 0 and t < starts[k] + lib.funcs[starts[k]]:
-        return starts[k] + lib.funcs[starts[k]] - t                  # inside a known function: to its end
+    if k >= 0 and t < starts[k] + funcs.get(starts[k], 0):
+        return starts[k] + funcs[starts[k]] - t                  # inside a known function: to its end
     if k + 1 < len(starts):
         end = min(end, starts[k + 1])
     far, va = t, t
@@ -1093,13 +1094,90 @@ def extent(lib, md, t, starts):
     return va - t
 
 
+def ended(word):
+    """Whether code can not go on after this instruction: ret, br, b, udf, brk, or padding (nop)"""
+    return word & 0xfffffc1f in (0xd65f0000, 0xd61f0000) or word >> 26 == 5 or word >> 16 == 0 or word & 0xffe0001f == 0xd4200000 or word in (0xd503201f, 0xd65f0bff)
+
+
+def by_number(lib):
+    """Places of the game that the mod names by their distance from its start, as numbers in its code and
+    data: it calls and replaces functions that way, and nothing else says that they are functions."""
+    mods, games = [l for l in lib.libs if HOOKERS & l.exports.keys()], [l for l in lib.libs if l.hookable]
+    if not mods or not games:
+        return set()
+    game, found = max(games, key=lambda l: l.image_end - l.at), set()
+    for mod in mods:
+        for s in mod.code:
+            const, far = {}, {}                                      # register -> a number; -> how far from some address
+            for (w,) in struct.iter_unpack("<I", s.data()[:s["sh_size"] & ~3]):
+                kind, rd, rn = w & 0x7f800000, w & 31, w >> 5 & 31
+                if kind == 0x52800000:                               # movz
+                    v = const[rd] = (w >> 5 & 0xffff) << 16 * (w >> 21 & 3)
+                elif kind == 0x72800000 and rd in const:             # movk
+                    sh = 16 * (w >> 21 & 3)
+                    v = const[rd] = const[rd] & ~(0xffff << sh) | (w >> 5 & 0xffff) << sh
+                elif kind == 0x11000000:                             # add, in one or two steps
+                    v = (w >> 10 & 0xfff) << 12 * (w >> 22 & 1)
+                    if rn in const:
+                        found.add(const[rn] + v)
+                    v = far[rd] = v + (0 if w >> 22 & 1 else far.get(rn, 0))
+                else:
+                    if w & 0xfffffc1f == 0xd65f0000:
+                        const, far = {}, {}
+                    continue
+                found.add(v)
+        for v, _, _, flags, d in mod.segs:
+            if not flags & 1:
+                found.update(x for (x,) in struct.iter_unpack("<I", d[:len(d) & ~3]))
+    return {game.at + v for v in found if v & 3 == 0 and game.in_code(game.at + v)}
+
+
+def gaps(lib, md, funcs):
+    """Functions in the stretches of code that belong to none of the known ones: {start: size}"""
+    out, known = {}, sorted(funcs.items())
+    for s in lib.code:
+        at, stop = s["sh_addr"], s["sh_addr"] + s["sh_size"]
+        k = bisect.bisect_left(known, (at, 0))
+        while at < stop:
+            end = min(known[k][0], stop) if k < len(known) else stop
+            while at < end:
+                w = int.from_bytes(lib.read(at, 4), "little") if at + 4 <= end else 0
+                if w == 0xd503201f or w >> 16 == 0:                  # padding
+                    at += 4
+                    continue
+                size = extent(lib, md, at, [end], {}) or 4
+                out[at] = size = min(size, end - at)
+                words = struct.unpack(f"<{size // 4}I", lib.read(at, size // 4 * 4))
+                last = words[0]                                      # before any padding
+                for n in range(1, len(words)):                       # a call that never returns can end a function without a ret
+                    w = words[n]
+                    if w == 0xd503201f:
+                        continue
+                    saves = w & 0xffc003e0 == 0xa98003e0 or w & 0xffc003ff == 0xd10003ff   # stp ..., [sp, #-n]! or sub sp, sp, #n
+                    if (last >> 26 == 0x25 or ended(last)) and (saves or words[n - 1] == 0xd503201f and (at + 4 * n) % 16 == 0):
+                        out[at + 4 * n] = size - 4 * n
+                    last = w
+                at += max(size, 4)
+            if k < len(known):
+                at = max(at, sum(known[k]))
+                k += 1
+    return out
+
+
 def translate(a):
     t0, lib = time.time(), open_lib(a.lib, a.member)
     whole = not a.o.endswith(".c")
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
     md.detail = True
-    done, errs, guessed, wild = {}, collections.Counter(), 0, []
+    done, errs, guessed, wild, swept, sizes = {}, collections.Counter(), 0, [], None, {}
     pointers = {t for _, t in lib.relocs if t < lib.image_end and lib.in_code(t) and t & 3 == 0}
+    named = by_number(lib)
+    starts = sorted(lib.funcs)
+    def fits(t):                                                 # inside a known function, only right after an end
+        k = bisect.bisect_right(starts, t) - 1
+        return k < 0 or t >= starts[k] + lib.funcs[starts[k]] or ended(int.from_bytes(lib.read(t - 4, 4), "little"))
+    known = named & set(starts)
+    pointers |= {t for t in named - known if fits(t)}
     todo = dict(lib.funcs)
     pool = multiprocessing.Pool(a.jobs, worker_start, (a.lib, a.member)) if whole else None
     if not whole:
@@ -1126,6 +1204,10 @@ def translate(a):
                 errs[t] = "a call outside the code"
                 done[t] = f'void fn_{t:x}(Ctx *c) {{ (void)c; guest_stop("{t:#x}: not code"); }}\n'
         guessed += len(todo)
+        sizes.update(todo)
+        if not todo and swept is None and named:                     # what the mod could still ask for in some other way
+            todo = {t: n for t, n in gaps(lib, md, {**lib.funcs, **sizes}).items() if t not in done and lib.can_hook(t)}
+            swept = len(todo)
     if pool:
         pool.close()
     img = bytearray(max(v + fs for v, fs, _, _, _ in lib.segs))
@@ -1156,21 +1238,17 @@ def translate(a):
         put = lambda name, data: open(os.path.join(a.o, name), "wb").write(data if isinstance(data, bytes) else data.encode())
         put("image.bin", bytes(img))
         put("tables.c", head + protos + "".join(tab))
-        parts, k = 0, 0
-        while k < len(order):
-            chunk, size = [], 0
-            while k < len(order) and size < a.part << 20:
-                chunk.append(done[order[k]])
-                size += len(chunk[-1])
-                k += 1
-            text = "\n".join(chunk)
+        parts = set()                                                # by address, so that a new function changes only its own part
+        for p, vas in itertools.groupby(order, lambda v: v // (a.part << 10)):
+            parts.add(p)
+            text = "\n".join(done[v] for v in vas)
             used = sorted(set(re.findall(r"\b((?:fn|imp)_[0-9a-f]+)\(", text)))
-            put(f"part{parts:03}.c", head + "".join(f"void {u}(Ctx *c);\n" for u in used) + "\n" + text)
-            parts += 1
+            put(f"part{p:03}.c", head + "".join(f"void {u}(Ctx *c);\n" for u in used) + "\n" + text)
+        put("named.txt", "".join(f"{t:#x}\n" for t in sorted(named)))
         for n in os.listdir(a.o):                                    # parts left by an earlier, longer translation would be linked too
-            if re.fullmatch(r"part\d{3,}\.c", n) and int(n[4:-2]) >= parts:
+            if re.fullmatch(r"part\d{3,}\.c", n) and int(n[4:-2]) not in parts:
                 os.remove(os.path.join(a.o, n))
-        where = f"{a.o}{os.sep}: {parts} parts"
+        where = f"{a.o}{os.sep}: {len(parts)} parts"
     else:
         with open(a.o, "w") as o:
             o.write(head + "\n" + protos + "\n" + "\n".join(done[v] for v in order) + "".join(tab))
@@ -1178,6 +1256,8 @@ def translate(a):
     print(f"{len(order)} functions ({guessed} found by following calls and pointers), {len(errs)} left as stubs -> {where}")
     print(f"{len(lib.imports)} imports, {len(lib.relocs)} relocations, {len(wild)} functions with an unrecognised jump, "
           f"{sum(map(len, done.values())) / 2**20:.1f} MiB of C, {time.time() - t0:.0f} s")
+    if named:
+        print(f"the mod names {len(named)} places of the game: {len(known)} known functions, {len((named - known) & set(done))} new ones; {swept} more functions in code that nothing names")
     shapes = collections.defaultdict(list)
     for va, why in wild:
         shapes[re.sub(r"0x[0-9a-f]+|\b\d+\b", "N", why)].append((va, why))
@@ -1279,7 +1359,7 @@ def main():
     sp = p.add_subparsers(required=True)
     q = sp.add_parser("translate"); q.add_argument("lib", help="an APK or a library; several, separated by commas, are linked together"); q.add_argument("-o", required=True)
     q.add_argument("--member", default="libc++_shared.so,libPVZ2.so,libRFLib.so,libNimble.so", help="which libraries of an APK")
-    q.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1)); q.add_argument("--part", type=int, default=2, help="MiB of C per file")
+    q.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1)); q.add_argument("--part", type=int, default=64, help="KiB of the original's code per file")
     q.add_argument("--top", type=int, default=40); q.add_argument("--strict", action="store_true", help="fail if anything is left as a stub"); q.set_defaults(f=translate)
     q = sp.add_parser("coverage"); q.add_argument("lib"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=coverage)
     q = sp.add_parser("apk"); q.add_argument("apk"); q.add_argument("--top", type=int, default=25); q.set_defaults(f=apk)

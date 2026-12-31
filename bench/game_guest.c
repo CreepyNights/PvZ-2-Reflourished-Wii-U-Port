@@ -14,6 +14,10 @@ extern void *fopen(const char *, const char *);
 extern char *fgets(char *, int, void *), *strstr(const char *, const char *);
 extern unsigned long strtoul(const char *, char **, int);
 extern int fclose(void *);
+#ifndef SECRET
+#define SECRET 0
+#define SECRET2 0
+#endif
 extern int dl_iterate_phdr(int (*)(void **, unsigned long, void *), void *);
 static int base_of(void **info, unsigned long n, void *to) { if (strstr(info[1], "libPVZ2.so")) *(void **)to = info[0]; return 0; }
 __attribute__((constructor)) static void start(void) {               /* like the real one, it looks for the game in memory */
@@ -24,6 +28,9 @@ __attribute__((constructor)) static void start(void) {               /* like the
     if (f) fclose(f);
     dl_iterate_phdr(base_of, &really);
     note("mod constructor", !base || base != (unsigned long)really);
+    if (((int (*)(int))(base + SECRET))(5) != 47) note("secret", 1);     /* its number is in the code */
+    static volatile unsigned char odd[] = { SECRET2 & 255, SECRET2 >> 8 & 255, SECRET2 >> 16 & 255 };
+    if (((int (*)(int))(base + (odd[0] | odd[1] << 8 | odd[2] << 16)))(5) != 58) note("secret", 2);   /* here it is not */
     if (A64HookFunction((void *)(base + ((char *)damage - (char *)really)), more, (void **)&original)) note("not replaced", 1);
 }
 #else
@@ -43,6 +50,7 @@ extern const unsigned char *glGetString(unsigned);
 extern int slCreateEngine(void *, unsigned, void *, unsigned, void *, void *);
 extern const void *const SL_IID_PLAY, *const SL_IID_ENGINE;
 extern unsigned long pthread_self(void);
+__asm__(".text\n nop\n secret: add w0, w0, #42\n ret\n nop\n secret2: add w0, w0, #53\n ret");   /* in no table, and nothing here uses them */
 static unsigned long first;
 __attribute__((visibility("default"))) void note(const char *s, long v) { __android_log_print(4, "game", "%s %ld%s", s, v, pthread_self() == first ? "" : " (drawing thread)"); }
 __attribute__((visibility("default"), noinline)) int damage(int n) { __asm__ volatile(""); return n + 1; }

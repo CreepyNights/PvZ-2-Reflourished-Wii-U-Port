@@ -20,6 +20,10 @@ def main():
            f"-I{W}/fake", f"-I{os.path.dirname(jdk)}", f"-I{os.path.dirname(jdk)}/linux", f"{ROOT}/bench/game_guest.c"]
     libs = []
     for name, define, needs in (("libc++_shared.so", "LIB_CXX", 0), ("libNimble.so", "LIB_NIMBLE", 1), ("libPVZ2.so", "LIB_GAME", 2), ("libRFLib.so", "LIB_RFL", 3)):
+        if name == "libRFLib.so":                                # it knows places of the game by number only
+            at = {l.split()[2]: l.split()[0] for l in sh("llvm-nm", libs[2]).splitlines() if "secret" in l}
+            sh("llvm-strip", "--strip-unneeded", libs[2])
+            arm += [f"-DSECRET=0x{at['secret']}", f"-DSECRET2=0x{at['secret2']}"]
         sh(*arm, f"-D{define}", *libs[:needs], f"-Wl,-soname,{name}", "-o", f"{W}/{name}")
         libs.append(f"{W}/{name}")
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", ",".join(libs), "-o", f"{W}/game_a64.c").strip())

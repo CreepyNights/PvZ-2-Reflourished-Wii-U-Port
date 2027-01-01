@@ -86,7 +86,7 @@ resultado contiene código del juego: es para tu consola, no para compartir.
 - `python3 bench/carrytest.py` comprueba que las cuentas de 64 bits aguantan una interrupción detrás de cada instrucción. El
   procesador las hace en dos pasos y, según un registro de la consola, una interrupción entre los dos puede perder lo que
   «se lleva» la suma: una lista no termina nunca y el juego se cierra. `recomp/carry.py` lo evita retocando el ensamblador de
-  GCC. Sin él, el mismo ensayo da 6357 resultados malos de 20 736.
+  GCC. Sin él, el mismo ensayo da 8779 resultados malos de 23 616.
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
 - `python3 bench/scene.py` dibuja en el PC una imagen con 40 pruebas de OpenGL ES 2 (texturas de cada tipo, mezclas,

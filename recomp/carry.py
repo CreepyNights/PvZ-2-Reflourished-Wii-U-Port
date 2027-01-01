@@ -4,7 +4,7 @@
 Espresso is a 32-bit processor: it adds 64 bits in two instructions, and the first leaves in a register (XER) whether it
 carried. On the console an interruption between the two can lose that, and then a list ends 4 GiB away from its end: see
 "crash" in the README. Here the carry goes through a comparison instead, in cr5, which GCC is told to leave alone
-(-ffixed-cr5). What is done to GCC's assembly:
+(-ffixed-cr5), and not to share the end of two sums (-fno-crossjumping), which would part them. What is done to GCC's assembly:
 
     addic 8,8,24                  addic 8,8,24
     addze 9,9         ->          cmplwi 5,8,24          carried if the sum is smaller than what was added
@@ -13,7 +13,7 @@ carried. On the console an interruption between the two can lose that, and then 
                               .Lcarry1:
 """
 import re, sys
-LT, GT, SO = 20, 21, 23                                              # bits of cr5
+LT, GT = 20, 21                                              # bits of cr5
 LINE = re.compile(r"^(?:([^\s#][^:\n]*):.*|[ \t]+([a-z][\w.]*)(?:[ \t]+([^\n#]*))?.*)$", re.M)
 MAKE = {"addic", "addic.", "addc", "subfc", "subfic", "srawi"}
 USE = {"addze", "addme", "adde", "subfe", "subfze", "subfme"}
@@ -21,7 +21,7 @@ OTHER = {"sraw", "sraw.", "srawi.", "addc.", "subfc.", "mcrxr", "mtxer"}   # the
 
 
 def made(op, a):
-    """(what to compare, True if before the instruction, the bit, its value when there is a carry), or None"""
+    """(what to compare, True if before the instruction, None if in its place, the bit, its value when there is a carry), or None"""
     d, x, y = a
     if op in ("addic", "addic."):
         n = int(y, 0)
@@ -36,8 +36,8 @@ def made(op, a):
         n = int(y, 0)
         if n >= 0:
             return f"cmplwi 5,{x},{n}", True, GT, 0
-        if n == -1:
-            return "crclr 23", True, SO, 0
+        # n - x borrows if x is one of the last -n - 1 numbers; the instruction itself becomes -1 - (x - n - 1)
+        return f"addic {d},{x},{-n - 1}\n\tcmplwi 5,{d},{-n - 1}\n\tsubfic {d},{d},-1", None, LT, 0
 
 
 def used(op, a, bit, value, label):
@@ -73,9 +73,8 @@ def safe(text):
                     how = last[3]
                     if how:
                         new = used(op, a, how[2], how[3], f".Lcarry{done}")
-                        if not last[4]:
-                            s = last[2]
-                            edits.append((s.start(), s.start(), f"\t{how[0]}\n") if how[1] else (s.end(), s.end(), f"\n\t{how[0]}"))
+                        s = last[2]
+                        edits.append((s.start(), s.end(), f"\t{how[0]}") if how[1] is None else (s.start(), s.start(), f"\t{how[0]}\n") if how[1] else (s.end(), s.end(), f"\n\t{how[0]}"))
                 if new:
                     edits.append((m.start(), m.end(), new))
                     done += 1
@@ -86,15 +85,13 @@ def safe(text):
                 last = (op, a, m)
             elif op in MAKE and len(a) == 3:
                 try:
-                    last = [op, a, m, made(op, a), False]
+                    last = (op, a, m, made(op, a))
                 except ValueError:                                   # the low half of an address
                     last = None
             else:
                 last = None
         elif op in ("bl", "bctrl", "blrl", "bla"):
             last = None
-        elif not op.startswith("."):
-            pass
         before = m if not op.startswith(".") else before
     edits.sort(key=lambda e: (e[0], e[1]))
     for a, b, new in edits:

@@ -45,6 +45,11 @@ a-1
 a+1
 (i64)(a-b)>>3
 a+0x7fffffff
+-17-a
+-16-(a+b)
+-2-a
+-32768-a
+(u32)b-32768-a
 """.split("\n")[1:-1]
 VALUES = "0,1,2,8,23,24,25,0x7fff,0x8000,0x8001,0x7fffffff,0x80000000,0xffffffff,0xfffffff8,0x100000000ull,0x100000018ull,0xffffffff00000000ull,0xffffffffffffffffull,0xffffffffffffffe8ull,0x8000000000000000ull,0x7fffffffffffffffull,0x3ebaaf4000000010ull,0x1234567890abcdefull,0xfedcba9876543210ull"
 MAIN = """
@@ -74,7 +79,7 @@ def main():
                 f.write(text)
         sh(*GCC, "-O0", "-c", "good.c", "main.c")
         for o in ("-Os", "-O2", "-O3"):
-            sh(*GCC, o, "-ffixed-cr5", "-S", "test.c")
+            sh(*GCC, o, "-ffixed-cr5", "-fno-crossjumping", "-S", "test.c")
             plain = open(f"{d}/test.s").read()
             new, done, left = carry.safe(plain)
             for what, text, right in (("safe", new, True), ("safe, interrupted", spoil(new), True), ("plain, interrupted", spoil(plain), False)):

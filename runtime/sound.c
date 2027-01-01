@@ -215,7 +215,7 @@ static void playing(Ctx *c) {
         lock();
         if (p->count && p->at[p->first] == at) { p->first = (p->first + 1) % QUEUE; p->count--; p->index++; }
         unlock();
-        if (p->call && !p->stop) { c->x[0] = FACE(p->self, BUFFERS); c->x[1] = p->context; guest_call(c, p->call); }
+        if (p->call && !p->stop) { c->x[0] = FACE(p->self, BUFFERS); c->x[1] = p->context; guest_callback(c, p->call); }
     }
     out_close(o);
     p->ended = 1;

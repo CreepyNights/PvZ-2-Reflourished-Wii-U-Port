@@ -440,7 +440,7 @@ I(pthread_once) {
     uint32_t a = X(0), f = X(1), s;
     for (;;) {
         if ((s = get(a)) == 2) break;
-        if (!s && cas(a, 0, 1)) { guest_call(c, f); SWAP(a, 2); futex_wake(a, 0xffffffffu); break; }
+        if (!s && cas(a, 0, 1)) { guest_callback(c, f); SWAP(a, 2); futex_wake(a, 0xffffffffu); break; }
         if (s == 1) futex_wait(a, 1, -1);
     }
     ACQUIRE;

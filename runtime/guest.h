@@ -419,6 +419,9 @@ int guest_load(void);                                            /* 0: not enoug
 void guest_missing(void (*say)(const char *name));               /* the imports nobody provides */
 uint32_t guest_alloc(uint32_t size);                             /* zeroed, 16-byte aligned */
 uint32_t guest_symbol(const GuestLib *lib, const char *name);      /* its address, or 0; lib NULL: in any */
+/* From a host function that calls more than once, or goes on after: what is called leaves its own stack pointer in c, and
+ * without this each call would begin lower than the one before, until it wrote below the stack. */
+static inline void guest_callback(Ctx *c, uint32_t f) { const uint64_t sp = c->x[31]; guest_call(c, f); c->x[31] = sp; }
 uint64_t guest_apply(Ctx *c, uint32_t f, int nargs, const uint64_t *args);   /* from a host function; at most 8 arguments */
 void guest_first(Ctx *c);                                        /* for calls from the host's first thread */
 uint64_t guest_run(const char *name, int nargs, const uint64_t *args);

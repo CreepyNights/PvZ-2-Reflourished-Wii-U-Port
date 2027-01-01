@@ -56,14 +56,28 @@ extern int slCreateEngine(Sl *, unsigned, void *, unsigned, void *, void *);
 extern const void *const SL_IID_PLAY, *const SL_IID_ENGINE, *const SL_IID_BUFFERQUEUE, *const SL_IID_ANDROIDCONFIGURATION;
 static short wave[3][2 * 480];
 static volatile int played;
-static void next(Sl queue, void *mine) { if (mine == wave && (*queue)[0](queue, wave[played++ % 3], (unsigned)sizeof wave[0])) played = -99999; }
+extern void qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *));
+/* the stack must be at the same place each time that the host calls */
+static unsigned long least, most;
+__attribute__((noinline)) static void look(const void *p) { unsigned long a = (unsigned long)p; if (!most || a > most) most = a; if (!least || a < least) least = a; __asm__ volatile(""); }
+static int order(const void *a, const void *b) { int here; look(&here); __asm__ volatile("" : : "r"(&here)); return *(const int *)a - *(const int *)b; }
+static int sorts(void) {
+    static int v[300];
+    for (int k = 0; k < 300; k++) v[k] = k * 7919 % 300;
+    qsort(v, 300, sizeof *v, order);
+    int bad = least != most;
+    for (int k = 0; k < 300; k++) bad |= (v[k] != k) << 1;
+    least = most = 0;
+    return bad;
+}
+static void next(Sl queue, void *mine) { int here; look(&here); __asm__ volatile("" : : "r"(&here)); if (mine == wave && (*queue)[0](queue, wave[played++ % 3], (unsigned)sizeof wave[0])) played = -99999; }
 static int sound(void) {
     Sl engine, make, mix, player, play, queue, setup, again;
     unsigned from[2] = { 0x800007bd, 3 }, pcm[7] = { 2, 2, 48000000, 16, 16, 3, 2 }, state[2];
     void *to[2] = { 0, 0 }, *source[2] = { from, pcm };
     const void *ids[2] = { SL_IID_BUFFERQUEUE, SL_IID_ANDROIDCONFIGURATION };
     unsigned yes[2] = { 1, 1 };
-    int bad = 0;
+    int bad = sorts() << 16;
     for (int k = 0, y = 0, dy = 3000; k < 3 * 480; k++) { wave[k / 480][2 * (k % 480)] = wave[k / 480][2 * (k % 480) + 1] = (short)y; if (y + dy > 9000 || y + dy < -9000) dy = -dy; y += dy / 4; }
     bad |= slCreateEngine(&engine, 0, 0, 0, 0, 0) || (*engine)[0](engine, 0) || (*engine)[3](engine, SL_IID_ENGINE, &make);
     bad |= (*make)[7](make, &mix, 0, 0, 0) << 1 || (*mix)[0](mix, 0);
@@ -74,6 +88,7 @@ static int sound(void) {
     bad |= ((*queue)[0](queue, wave[0], (unsigned)sizeof wave[0]) != 7) << 10 | (*queue)[2](queue, state) << 11 | (state[0] != 3) << 12 | (*play)[0](play, 3) << 13;
     for (int k = 0; k < 4000 && played >= 0 && played < 12; k++) { long t[2] = { 0, 1000000 }; nanosleep(t, 0); }
     if (played < 12) bad |= 1 << 14;
+    bad |= (least != most) << 15;
     return bad;
 }
 extern unsigned long pthread_self(void);

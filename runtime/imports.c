@@ -71,7 +71,7 @@ I(strstr) { RETP(strstr(S(0), S(1))); }
 static int compare(Ctx *c, uint32_t f, uint32_t a, uint32_t b, uint64_t arg, int r) {
     c->x[0] = a; c->x[1] = b;
     if (r) c->x[2] = arg;
-    guest_call(c, f);
+    guest_callback(c, f);
     return (int32_t)c->x[0];
 }
 static void swap(uint32_t a, uint32_t b, uint32_t n) {

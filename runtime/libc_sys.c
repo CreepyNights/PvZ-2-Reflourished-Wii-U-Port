@@ -190,7 +190,7 @@ I(dlsym) {
     RET(a);
 }
 I(dl_iterate_phdr) {                                             /* struct: address 0, name 8, program headers 16, how many 24 */
-    uint32_t f = X(0), sp = X(31), info = guest_block(64, 16);
+    uint32_t f = X(0), info = guest_block(64, 16);
     uint64_t arg = c->x[1];
     c->x[0] = 0;
     for (uint32_t k = 0; k < guest_lib_count && !X(0); k++) {
@@ -198,8 +198,8 @@ I(dl_iterate_phdr) {                                             /* struct: addr
         memset(PTR(void, info), 0, 64);
         stu64(info, at); stu64(info + 8, ADDR(guest_libs[k].name));
         stu64(info + 16, at + ldu32(at + 32)); stu16(info + 24, ldu16(at + 56));
-        c->x[0] = info; c->x[1] = 64; c->x[2] = arg; c->x[31] = sp;
-        guest_call(c, f);
+        c->x[0] = info; c->x[1] = 64; c->x[2] = arg;
+        guest_callback(c, f);
     }
     guest_unblock(info);
 }

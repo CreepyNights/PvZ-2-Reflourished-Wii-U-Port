@@ -4,6 +4,7 @@
 #include "gl.h"
 #include "host.h"
 #include "sound.h"
+#include <coreinit/core.h>
 #include <coreinit/debug.h>
 #include <coreinit/exception.h>
 #include <coreinit/mutex.h>
@@ -58,7 +59,7 @@ static void state_of_things(void) {
 }
 
 /* ---- crashes: the callback only takes notes and sets the broken thread aside; a thread of its own writes them */
-static struct { const char *what; uint32_t pc, lr, sp, at, r[32]; } crash;
+static struct { const char *what; unsigned core; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
 static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
@@ -72,7 +73,7 @@ static void crash_line(void) {
     char in[120] = "", from[120] = "";                           /* of the console's libraries; what is the game's comes after */
     OSGetSymbolName(crash.pc, in, sizeof in); OSGetSymbolName(crash.lr, from, sizeof from);
     in[sizeof in - 1] = from[sizeof from - 1] = 0;
-    say("crash: %s at %#x, address %#x, in %s", crash.what, (unsigned)crash.pc, (unsigned)crash.at, in);
+    say("crash: %s on core %u at %#x, address %#x, in %s", crash.what, crash.core, (unsigned)crash.pc, (unsigned)crash.at, in);
     say("  from %#x, %s", (unsigned)crash.lr, from);
 }
 static void crash_path(void) {                                   /* who called that function of the console */
@@ -105,7 +106,7 @@ static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
         gl_crashed();
         over = 1;
-        crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
+        crash.what = what; crash.core = OSGetCoreId(); crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
         OSResumeThread(&reporter);
     }
@@ -129,7 +130,7 @@ static uint32_t back(void *p) { (void)p; gl_back(); drawn = ~0u; return 0; }
 
 static volatile int state;                                       /* 1 started, 2 could not */
 static int starting(int n, void *p) {
-    static const GameHost host = { .width = 1280, .height = 720, .picture = picture, .show = gl_show };
+    static const GameHost host = { .width = 1280, .height = 720, .picture = picture, .show = gl_show, .core = GL_CORE };
     (void)n;
     if (p && !gl_ready()) say("the graphics cannot start");
     if (!writes) return 0;

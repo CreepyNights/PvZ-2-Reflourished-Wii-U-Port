@@ -56,6 +56,7 @@ extern char guest_root[256];                                     /* the folder t
 extern void (*host_halt)(void);                                  /* what a thread does after a fatal error; NULL: abort */
 void guest_where(uint32_t pc, uint32_t sp, int most);            /* says which guest functions a PowerPC stack is in */
 void guest_asked(uint32_t block, int most);                      /* says what a thread asked of Android last */
+extern uint32_t threads_fixed, threads_fixed_to;                 /* the thread that runs this guest function is made for this core of the console */
 uint32_t threads_block(uint32_t sp);                             /* the block of the thread with this PowerPC stack */
 #define TLS_SIZE 512                                             /* that block: Android's part, ours from 128 on, and from 256 what it asked */
 int host_readable(uint32_t a, uint32_t n);                       /* whether reading there is safe */

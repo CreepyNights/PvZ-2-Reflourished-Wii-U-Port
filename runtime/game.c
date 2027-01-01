@@ -152,6 +152,7 @@ A(os) { TEXT("14"); }
 A(device_id) { TEXT("wiiu"); }
 A(memory_used) { j->ret = 512u << 20; }
 A(memory_total) { j->ret = 1024u << 20; }
+A(memory_available) { j->ret = 512u << 20; }
 A(blocks) { j->ret = 1u << 20; }                                 /* with blocks of 4 KiB, 4 GiB: enough for the game not to complain */
 A(block_size) { j->ret = 4096; }
 A(version) { j->ret = VERSION; }
@@ -353,7 +354,7 @@ static const JAnswer answers[] = {
     { APP, "Device_GetDeviceName", a_device }, { APP, "Device_ShowKeyboard", a_keyboard_show }, { APP, "Device_ShowNumericKeyboard", a_keyboard_show },
     { APP, "Device_HideKeyboard", a_keyboard_hide }, { APP, "Device_IsKeyboardShowing", a_keyboard_is }, { APP, "Device_KillApplication", NO },
     { APP, "Device_ExitToHome", NO }, { APP, "Device_ForceRotateToOrientation", NO },
-    { APP, "Diag_GetDeviceID", a_device_id }, { APP, "Diag_GetMemoryUsed", a_memory_used }, { APP, "Diag_GetMemoryTotal", a_memory_total },
+    { APP, "Diag_GetDeviceID", a_device_id }, { APP, "Diag_GetMemoryUsed", a_memory_used }, { APP, "Diag_GetMemoryTotal", a_memory_total }, { APP, "Diag_GetMemoryAvailable", a_memory_available },
     { APP, "Diag_GetHardwareModel", a_device }, { APP, "Diag_GetOSVersion", a_os }, { APP, "Util_GetUUIDString", a_uuid },
     { APP, "Info_SysGetProductVersion", a_version }, { APP, "Info_SysGetProductVersionString", a_version_text },
     { APP, "Info_SysGetUserCurrencySymbol", a_currency }, { APP, "Info_SysGetUserCurrencyCode", a_currency_code }, { APP, "Info_SysGetPackageName", a_package },
@@ -493,7 +494,8 @@ int game_start(const GameHost *h) {
     void (*make_attr)(Ctx *) = guest_find_import("pthread_attr_init"), (*size)(Ctx *) = guest_find_import("pthread_attr_setstacksize"), (*create)(Ctx *) = guest_find_import("pthread_create");
     t.x[0] = attr; make_attr(&t);
     t.x[0] = attr; t.x[1] = 8u << 20; size(&t);
-    t.x[0] = self; t.x[1] = attr; t.x[2] = guest_export(drawing); t.x[3] = 0; create(&t);
+    threads_fixed_to = host.core; threads_fixed = (uint32_t)guest_export(drawing);
+    t.x[0] = self; t.x[1] = attr; t.x[2] = threads_fixed; t.x[3] = 0; create(&t);
     if ((uint32_t)t.x[0]) { SAY("no drawing thread: error %u", (unsigned)t.x[0]); return 0; }
     step(c, ACT, "Native_createNativeApplicationLifecycleObserver", is.activity, 0, 0, 0);
     step(c, APP, "Native_applicationWillFinishLaunching", is.app, 1, (uint64_t[]){ ADDR(jni_string(c, "")) }, 0);

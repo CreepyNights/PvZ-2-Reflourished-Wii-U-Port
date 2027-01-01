@@ -30,7 +30,7 @@ static const char texture_v[] = "uniform mat4 u_matrix; attribute vec4 a_positio
     list_p[] = COMMON "uniform vec4 u_colors[4]; varying vec2 v_two[2]; void main() { gl_FragColor = u_colors[1] * v_two[0].x * 0.5 + u_colors[3] * (1.0 - v_two[1].y * 0.5) + u_colors[2] * v_two[1].x; }",
     hole_p[] = COMMON "uniform sampler2D u_image; varying vec2 v_uv; void main() { vec4 sample = texture2D(u_image, v_uv); if (sample.a < 0.5) discard; gl_FragColor = vec4(sample.rgb, 1.0); }";
 static struct { u32 texture, color, two, order, list, hole; int matrix, tint, moves, colors; } p;
-static u32 t_rgba, t_rgb, t_rgb1, t_565, t_4444, t_5551, t_alpha, t_light, t_light_alpha, t_etc, t_etc_odd, t_etc_alpha, t_changing, t_target, t_photo, fbo;
+static u32 t_rgba, t_rgb, t_rgb1, t_565, t_4444, t_5551, t_alpha, t_light, t_light_alpha, t_etc, t_etc_odd, t_etc2, t_etc_alpha, t_changing, t_target, t_photo, fbo;
 static const float same[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, white[4] = { 1, 1, 1, 1 };
 int scene_bad;                                                   /* what did not answer as it should */
 
@@ -67,6 +67,22 @@ static void etc1(u8 *to, int across, int down) {                 /* blocks of ev
         to[4] = (u8)b; to[5] = (u8)(b >> 8); to[6] = (u8)(b >> 16); to[7] = (u8)(b >> 24);
     }
 }
+static void etc2(u8 *to, int across, int down) {                 /* ETC2's smooth blocks, each with one transparency */
+    for (int n = 0; n < across * down; n++, to += 16) {
+        const int x = n % across, y = n / across, r = 8 * x, g = 16 * y, b = 60 - 4 * (x + y), h = r + 8, v = g + 16 > 127 ? 127 : g + 16, e = b > 4 ? b - 4 : 0;
+        u8 *s = to + 8;
+        for (int k = 0; k < 8; k++) to[k] = 0;
+        to[0] = (u8)(255 - 24 * ((x ^ y) & 7)); to[1] = 1;
+        s[4] = (u8)(g << 1 | e >> 5); s[5] = (u8)(e << 3 | r >> 3); s[6] = (u8)(r << 5 | v >> 2); s[7] = (u8)(v << 6 | e);
+        s[3] = (u8)(b << 7 | ((h > 63 ? 63 : h) >> 1) << 2 | 2 | ((h > 63 ? 63 : h) & 1));
+        for (int k = 0; k < 16; k++) {                           /* four bits say nothing, but the sums have to fit: two in range and the third out of it */
+            const int c[3] = { k << 7 | r << 1 | g >> 6, k >> 1 << 7 | (g & 63) << 1 | b >> 5, k >> 2 << 6 | (k & 1) << 5 | (b & 0x18) | (k & 2) << 1 | (b >> 1 & 3) };
+            int out = 0;
+            for (int m = 0; m < 3; m++) { s[m] = (u8)c[m]; const int a = (s[m] >> 3) + ((s[m] & 7) ^ 4) - 4; if (a < 0 || a > 31) out |= 1 << m; }
+            if (out == 4) break;
+        }
+    }
+}
 static u8 *rgba(int w, int h) {
     u8 *q = room;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, q += 4) {
@@ -101,6 +117,7 @@ void scene_start(void) {
     t_5551 = texture(NEAREST, CLAMP); glTexImage2D(TEX, 0, RGBA, 32, 32, 0, RGBA, 0x8034, w);
     etc1(room, 16, 16); t_etc = texture(NEAREST, CLAMP); glCompressedTexImage2D(TEX, 0, 0x8d64, 64, 64, 0, 16 * 16 * 8, room);
     etc1(room, 3, 2); t_etc_odd = texture(NEAREST, CLAMP); glCompressedTexImage2D(TEX, 0, 0x8d64, 10, 6, 0, 3 * 2 * 8, room);
+    etc2(room, 8, 8); t_etc2 = texture(NEAREST, CLAMP); glCompressedTexImage2D(TEX, 0, 0x9278, 32, 32, 0, 8 * 8 * 16, room);
     for (int k = 0; k < 8 * 8; k++) for (int c = 0; c < 8; c++) room[8 * k + c] = c < 3 ? (u8)((k % 8 + k / 8) * 17) : c < 4 ? 0x24 : 0;
     t_etc_alpha = texture(LINEAR, CLAMP); glCompressedTexImage2D(TEX, 0, 0x8d64, 32, 32, 0, 8 * 8 * 8, room);
     t_changing = texture(NEAREST, CLAMP); glTexImage2D(TEX, 0, RGBA, 16, 16, 0, RGBA, BYTES, 0);
@@ -159,7 +176,7 @@ static void square(int n) {
     case 9: picture(t_light); break;
     case 10: blended_picture(t_light_alpha); break;
     case 11: picture(t_etc); break;
-    case 12: picture(t_etc_odd); break;
+    case 12: picture(t_etc_odd); glEnable(BLENDING); glBlendFunc(SA, ISA); use_texture(t_etc2, same, white); rectangle(-.7f, -.7f, .7f, .7f, 1, 1); glDisable(BLENDING); break;
     case 13:                                                     /* it changes twice in the same frame, after being drawn */
         glBindTexture(TEX, t_changing); glTexSubImage2D(TEX, 0, 0, 0, 16, 16, RGBA, BYTES, rgba(16, 16));
         use_texture(t_changing, same, white); rectangle(-.9f, -.9f, -.05f, .9f, 1, 1);

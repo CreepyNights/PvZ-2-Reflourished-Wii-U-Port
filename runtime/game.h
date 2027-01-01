@@ -9,6 +9,7 @@ typedef struct {
     int width, height;
     int (*picture)(Ctx *c);                                      /* on the game's drawing thread, once, before anything is drawn; 0: failed */
     void (*show)(void);                                          /* after each frame */
+    unsigned core;                                               /* of the console: the drawing thread never leaves it */
 } GameHost;
 /* Loads the libraries and starts the game, which then runs on a thread of its own. 0: it could not. */
 int game_start(const GameHost *host);

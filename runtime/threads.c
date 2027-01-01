@@ -177,6 +177,7 @@ void threads_init(uint32_t tls, uint32_t stack, uint32_t size) {
 #endif
 }
 
+uint32_t threads_fixed, threads_fixed_to;
 static void thread_free(Thread *t) {
     if (jni_thread_end && t->tls) jni_thread_end(t->tls);
     guest_unblock(t->tls);
@@ -247,8 +248,9 @@ static void thread_run(Thread *t) {
 #ifdef __WIIU__
 static int entry(int n, void *t) { (void)n; OSSetThreadSpecific(CXX_AT, ((Thread *)t)->cxx); thread_run(t); return 0; }
 static int host_start(Thread *t, uint32_t size) {
+    const uint32_t where = t->fn == threads_fixed ? 1u << threads_fixed_to : OS_THREAD_ATTRIB_AFFINITY_ANY;
     t->host_stack = memalign(16, t->host_size = size);
-    if (!t->host_stack || !OSCreateThread(&t->host.os, (OSThreadEntryPointFn)entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_ANY)) return 0;
+    if (!t->host_stack || !OSCreateThread(&t->host.os, (OSThreadEntryPointFn)entry, 0, (void *)t, (uint8_t *)t->host_stack + size, size, 16, (OSThreadAttributes)where)) return 0;
     OSSetThreadRunQuantum(&t->host.os, QUANTUM);
     OSResumeThread(&t->host.os);
     return 1;

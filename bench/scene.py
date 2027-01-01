@@ -31,8 +31,8 @@ int main(void) {
     return 0;
 }
 """
-# What the console draws with other pixels on purpose: ETC1 becomes BC1 there.
-LOOSE = {11: 40, 12: 50, 35: 15}
+# What the console draws with other pixels on purpose: ETC1 and ETC2 become BC1 and BC3 there.
+LOOSE = {11: 40, 12: 35, 35: 15}
 
 
 def reference():

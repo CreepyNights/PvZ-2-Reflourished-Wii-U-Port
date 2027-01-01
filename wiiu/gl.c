@@ -48,8 +48,18 @@ static int stranger(void) {
     ONCE(39, 0, 0, 0, "another thread wants to draw: it is not listened to");
     return 1;
 }
+/* On another core GX2 takes the commands too, but they never reach the GPU, or it crashes. A running thread can not be
+ * trusted to go where OSSetThreadAffinity says, which is why this one is made for its core: see threads_fixed. */
+static int astray(void) {
+    const unsigned core = OSGetCoreId();
+    if (core == GL_CORE) return 0;
+    OSSetThreadAffinity(OSGetCurrentThread(), 1 << GL_CORE);
+    for (int k = 0; k < 100 && OSGetCoreId() != GL_CORE; k++) OSSleepTicks(OSMillisecondsToTicks(2));
+    ONCE(40, core, OSGetCoreId(), 0, "the drawing thread was on core %u, and is now on core %u", core, (unsigned)OSGetCoreId());
+    return OSGetCoreId() != GL_CORE;
+}
 static int enter(void) {                                         /* 0: there is no picture (any more) */
-    if (stranger()) return 0;
+    if (stranger() || astray()) return 0;
     for (;;) {
         inside = 1;
         if (!wanted) return on;
@@ -115,14 +125,16 @@ static void *get(uint32_t n, int kind) { return n && n < things_n && things[n].k
 
 /* ---- textures */
 typedef struct { GX2SurfaceFormat format; uint32_t map; uint8_t from, to; } Kind;   /* bytes of an element, in the game's memory and here */
+#define PACKED(kind) ((kind) >= ETC1)                            /* in blocks of 4x4 */
 #define MAP(r, g, b, a) GX2_COMP_MAP(GX2_SQ_SEL_##r, GX2_SQ_SEL_##g, GX2_SQ_SEL_##b, GX2_SQ_SEL_##a)
-enum { RGBA8, RGB8, R565, R4444, R5551, ALPHA8, LIGHT, LIGHT_ALPHA, ETC1, UNKNOWN };
+enum { RGBA8, RGB8, R565, R4444, R5551, ALPHA8, LIGHT, LIGHT_ALPHA, ETC1, ETC2, ETC2_ALPHA, UNKNOWN };
 static const Kind kinds[] = {                                    /* the first channel of the packed ones is the lowest bits */
     [RGBA8] = { GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, MAP(R, G, B, A), 4, 4 }, [RGB8] = { GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, MAP(R, G, B, 1), 3, 4 },
     [R565] = { GX2_SURFACE_FORMAT_UNORM_R5_G6_B5, MAP(B, G, R, 1), 2, 2 }, [R4444] = { GX2_SURFACE_FORMAT_UNORM_R4_G4_B4_A4, MAP(A, B, G, R), 2, 2 },
     [R5551] = { GX2_SURFACE_FORMAT_UNORM_R5_G5_B5_A1, MAP(B, G, R, A), 2, 2 }, [ALPHA8] = { GX2_SURFACE_FORMAT_UNORM_R8, MAP(0, 0, 0, R), 1, 1 },
     [LIGHT] = { GX2_SURFACE_FORMAT_UNORM_R8, MAP(R, R, R, 1), 1, 1 }, [LIGHT_ALPHA] = { GX2_SURFACE_FORMAT_UNORM_R8_G8, MAP(R, R, R, G), 2, 2 },
-    [ETC1] = { GX2_SURFACE_FORMAT_UNORM_BC1, MAP(R, G, B, 1), 8, 8 },
+    [ETC1] = { GX2_SURFACE_FORMAT_UNORM_BC1, MAP(R, G, B, 1), 8, 8 }, [ETC2] = { GX2_SURFACE_FORMAT_UNORM_BC1, MAP(R, G, B, 1), 8, 8 },
+    [ETC2_ALPHA] = { GX2_SURFACE_FORMAT_UNORM_BC3, MAP(R, G, B, A), 16, 16 },
 };
 static int kind_of(uint32_t format, uint32_t type) {
     switch (type << 16 | format) {
@@ -182,15 +194,16 @@ static void fill(Tex *x, uint32_t left, uint32_t top, uint32_t w, uint32_t h, co
     const Kind *k = &kinds[x->kind];
     const OSTime t = OSGetTime();
     GX2Surface *s = &x->t.surface;
-    uint32_t rows = x->kind == ETC1 ? (s->height + 3) / 4 : s->height;
+    uint32_t rows = PACKED(x->kind) ? (s->height + 3) / 4 : s->height;
     const Tiles tiles = { s->image, s->imageSize / k->to / ((rows + 7) & ~7u), k->to };
-    if (x->kind == ETC1) {
-        const uint32_t across = (w + 3) / 4;
+    if (PACKED(x->kind)) {
+        void (*const turn)(const uint8_t *, uint8_t *) = x->kind == ETC1 ? etc1_to_bc1 : x->kind == ETC2 ? etc2_to_bc1 : etc2_to_bc3;
+        const uint32_t across = (w + 3) / 4, each = k->to;
         for (uint32_t y = 0; y < (h + 3) / 4; y++) {
             uint8_t *to = line;
-            for (uint32_t b = 0; b < across; b++, to += 8, from += 8) {
-                if ((b | y) && !memcmp(from, from - 8, 8)) memcpy(to, b ? to - 8 : line + 8 * (across - 1), 8);   /* whole areas are empty */
-                else etc1_to_bc1(from, to);
+            for (uint32_t b = 0; b < across; b++, to += each, from += each) {
+                if ((b | y) && !memcmp(from, from - each, each)) memcpy(to, b ? to - each : line + each * (across - 1), each);   /* whole areas are empty */
+                else turn(from, to);
             }
             tiles_row(&tiles, 0, y, across, line);
         }
@@ -209,7 +222,8 @@ static void fill(Tex *x, uint32_t left, uint32_t top, uint32_t w, uint32_t h, co
         }
         tiles_row(&tiles, left, top + y, w, row);
     }
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, s->image, s->imageSize);
+    const uint32_t lines = tiles.pitch * 8 * k->to, unit4 = PACKED(x->kind) ? 4 : 1, one = top / unit4 / 8, end = ((top + h + unit4 - 1) / unit4 + 7) / 8;   /* rows of tiles */
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, (uint8_t *)s->image + one * lines, (end - one) * lines);   /* a small piece of a large texture is only that */
     x->filled = 1;
     converted += w * h / 1000; converting += (uint32_t)(OSGetTime() - t);
 }
@@ -231,8 +245,9 @@ I(image) {
 I(packed_image) {
     SEE_PACKED_IMAGE
     if (X(0) != 0x0de1 || X(1)) return;
-    if (X(2) != 0x8d64) { ONCE(33, X(2), 0, 0, "compressed textures of format %x are not understood", U(2)); return; }
-    if (enter()) image(bound[unit], X(3), X(4), ETC1, X(7));
+    const int kind = X(2) == 0x8d64 ? ETC1 : X(2) == 0x9274 ? ETC2 : X(2) == 0x9278 ? ETC2_ALPHA : UNKNOWN;
+    if (kind == UNKNOWN) { ONCE(33, X(2), 0, 0, "compressed textures of format %x are not understood", U(2)); return; }
+    if (enter()) image(bound[unit], X(3), X(4), kind, X(7));
     leave();
 }
 I(piece) {
@@ -241,12 +256,13 @@ I(piece) {
     const uint32_t left = X(2), top = X(3), w = X(4), h = X(5), from = ON_STACK(0);
     if (X(0) != 0x0de1 || X(1) || !x || !x->t.surface.image || !from || !w || !h) return;
     if (left > x->t.surface.width || w > x->t.surface.width - left || top > x->t.surface.height || h > x->t.surface.height - top) return;
-    if (x->c || x->kind == ETC1 || kind_of(X(6), X(7)) != x->kind) { ONCE(34, x->kind, X(6), X(7), "a piece that does not fit its texture (%d)", x->kind); return; }
+    if (x->c || PACKED(x->kind) || kind_of(X(6), X(7)) != x->kind) { ONCE(34, x->kind, X(6), X(7), "a piece that does not fit its texture (%d)", x->kind); return; }
     if (!enter()) { leave(); return; }
     if (busy(x->used)) {                                         /* what was already drawn needs the old picture: go on with a copy */
         void *copy = memory(x->t.surface.alignment, x->t.surface.imageSize);
         if (!copy) { leave(); return; }
         memcpy(copy, x->t.surface.image, x->t.surface.imageSize);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, copy, x->t.surface.imageSize);
         bury(x->t.surface.image);
         x->t.surface.image = copy; x->used = 0; x->changed = ++changes;
         GX2InitTextureRegs(&x->t);
@@ -931,9 +947,8 @@ int gl_ready(void) {
     return on;
 }
 void gl_here(void) {
-    OSSetThreadAffinity(OSGetCurrentThread(), 1 << GL_CORE);
-    for (int k = 0; k < 1000 && OSGetCoreId() != GL_CORE; k++) nap();
     painter = OSGetCurrentThread();
+    if (!astray()) host_say("gl: the drawing thread is in its place");
 }
 
 static void present(void) {                                      /* the end of a frame, whoever made it */

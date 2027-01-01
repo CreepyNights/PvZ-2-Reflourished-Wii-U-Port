@@ -470,6 +470,61 @@ unsigned game_frames(void) { return GET(frames); }
 void game_stop(void) { SET(stopping, 1); }
 int game_stopped(void) { return GET(stopped) != 0; }
 
+/* ---- A text of the game's that never ends. Three functions of its typesetter hand over how many letters a character takes
+ * and how many glyphs those are, and on the console one of the two came out as millions: the lists of glyphs grew until
+ * there was no memory. Here what they give is looked at; what can not be is told, with what it came from, and replaced. */
+enum { MOST = 32, TEXT_LETTERS = 0x1823078, TEXT_GLYPHS = 0x18027fc, TEXT_APPEND = 0x1822a54 };   /* each of their arrays has room for 32 */
+static uint32_t letters, glyphs, append_glyphs, faults;
+static int text_fault(const char *what) { if (faults++ < 6) { SAY("text: %s", what); return 1; } return faults % 1000 == 0; }
+static void text_numbers(const char *what, uint32_t at, unsigned n) {
+    char s[200];
+    int k = 0;
+    if (!at || !host_readable(at, 4 * n)) { SAY("  %s %#x, not readable", what, (unsigned)at); return; }
+    for (unsigned i = 0; i < n && k < (int)sizeof s - 12; i++) k += snprintf(s + k, sizeof s - (size_t)k, " %08x", (unsigned)ldu32(at + 4 * i));
+    SAY("  %s %#x:%s", what, (unsigned)at, s);
+}
+static void text_letters(Ctx *c) {                               /* of character x1, in x3, and how many in *x4 */
+    const uint32_t me = (uint32_t)c->x[0], which = (uint32_t)c->x[1], to = (uint32_t)c->x[3], n = (uint32_t)c->x[4];
+    guest_call(c, letters);
+    const uint64_t many = ldu64(n);
+    if (many <= MOST) return;
+    const uint32_t from = (uint32_t)ldu64(me + 0x5e8) + 2 * which;
+    if (text_fault("the letters of a character")) { SAY("  character %u: %08x%08x letters", (unsigned)which, (unsigned)(many >> 32), (unsigned)many); text_numbers("the text from there", from, 8); text_numbers("the letters", to, 8); }
+    stu16(to, ldu16(from));                                      /* the character as it is */
+    stu64(n, 1);
+}
+static void text_glyphs(Ctx *c) {                                /* of x2 letters in x1, as x3 says; they are added in x4, *x5 counts them, and it returns how many letters that was */
+    const uint32_t from = (uint32_t)c->x[1], info = (uint32_t)c->x[3], to = (uint32_t)c->x[4], n = (uint32_t)c->x[5];
+    const uint64_t many = c->x[2], before = ldu64(n);
+    guest_call(c, glyphs);
+    const uint64_t took = c->x[0], now = ldu64(n);
+    if (took >= 1 && took <= many && now >= before && now - before <= MOST) return;
+    if (text_fault("the glyphs of some letters")) {
+        SAY("  of %u letters it took %08x%08x, and there were %u glyphs and now %08x%08x", (unsigned)many, (unsigned)(took >> 32), (unsigned)took, (unsigned)before, (unsigned)(now >> 32), (unsigned)now);
+        text_numbers("the letters", from, 4); text_numbers("how they are", info, 6); text_numbers("the glyphs", to, 4);
+        const uint32_t font = host_readable(info, 24) ? (uint32_t)ldu64(info + 8) : 0;
+        text_numbers("the font", font, 16);
+        if (font && host_readable(font, 8)) SAY("  the font's functions are at %#x of the game", (unsigned)((uint32_t)ldu64(font) - guest_base));
+    }
+    if (now < before || now - before > MOST) stu64(n, before);
+    if (took < 1 || took > many) c->x[0] = many;
+}
+static void text_append(Ctx *c) {                                /* x6 glyphs */
+    if (c->x[6] > MOST) {
+        if (text_fault("glyphs to add")) { SAY("  %08x%08x, for character %u", (unsigned)(c->x[6] >> 32), (unsigned)c->x[6], (unsigned)c->x[1]); text_numbers("the letters", (uint32_t)c->x[3], 4); text_numbers("the glyphs", (uint32_t)c->x[5], 4); }
+        c->x[6] = 0;
+    }
+    guest_call(c, append_glyphs);
+}
+static void watch_text(void) {
+    static const struct { uint32_t at, first; } same[] = { { TEXT_APPEND, 0xd102c3ff }, { 0x1822f44, 0xd10343ff }, { 0x1823204, 0xd10203ff } };
+    for (unsigned k = 0; k < sizeof same / sizeof *same; k++) if (same[k].at >= guest_image_size || ldu32(guest_base + same[k].at) != same[k].first) { SAY("text: another version of the game, it is not watched"); return; }
+    letters = guest_hook(guest_base + TEXT_LETTERS, guest_export(text_letters));
+    glyphs = guest_hook(guest_base + TEXT_GLYPHS, guest_export(text_glyphs));
+    append_glyphs = guest_hook(guest_base + TEXT_APPEND, guest_export(text_append));
+    SAY("text: watched, %d %d %d", letters != 0, glyphs != 0, append_glyphs != 0);
+}
+
 int game_start(const GameHost *h) {
     host = *h;
     scale = f2bits32(1);
@@ -488,6 +543,7 @@ int game_start(const GameHost *h) {
     stored = MAKE("java/lang/Object");
     /* the mod comes last: it changes a game that has already registered its functions */
     if (!library(c, "libc++_shared.so") || !library(c, "libNimble.so") || !library(c, "libPVZ2.so") || !library(c, "libRFLib.so")) return 0;
+    watch_text();
     step(c, EA "bridge/NimbleCppApplicationLifeCycle", "onApplicationLaunch", 0, 1, (uint64_t[]){ 0 }, 0);
     uint64_t seven[7] = { ADDR(is.view), ADDR(is.http), ADDR(is.cloud), ADDR(is.connect), ADDR(is.achievements), ADDR(is.leaderboard), ADDR(is.notification) };
     uint32_t init = jni_native(APP, "Native_GameAppInitialize");

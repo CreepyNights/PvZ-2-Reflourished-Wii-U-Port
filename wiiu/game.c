@@ -7,8 +7,12 @@
 #include "sound.h"
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
+#include <coreinit/energysaver.h>
 #include <coreinit/exception.h>
+#include <coreinit/filesystem_fsa.h>
+#include <coreinit/interrupts.h>
 #include <coreinit/mutex.h>
+#include <coreinit/spinlock.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/memexpheap.h>
@@ -27,10 +31,24 @@ static int writes;
 static OSMutex m;
 static char lines[GL_ROWS][GL_COLUMNS + 1];                      /* the last ones, for the screen */
 static unsigned written, drawn = ~0u;
+/* The file is closed at once: the next step may hang the console. And it is written without asking for memory, which
+ * is what the C library's files do: there may be none, or the thread that broke may have been in the middle of asking. */
+static FSAClientHandle files;
+static void append(const char *s, size_t n) {
+    static char piece[4096] __attribute__((aligned(64)));
+    FSAFileHandle f;
+    if (FSAOpenFileEx(files, strchr(path, '/'), "a", 0x666, FS_OPEN_FLAG_NONE, 0, &f) < 0) return;
+    for (size_t at = 0; at <= n; at += sizeof piece) {           /* the end of the line too */
+        const size_t part = n + 1 - at < sizeof piece ? n + 1 - at : sizeof piece;
+        memcpy(piece, s + at, part);
+        if (at + part == n + 1) piece[part - 1] = '\n';
+        if (FSAWriteFile(files, piece, 1, part, f, 0) < 0) break;
+    }
+    FSACloseFile(files, f);
+}
 static void line(const char *s) {
     OSLockMutex(&m);
-    FILE *f = writes ? fopen(path, "a") : 0;                     /* closed at once: the next step may hang the console */
-    if (f) { fprintf(f, "%s\n", s); fclose(f); }
+    if (writes) append(s, strlen(s));
     for (size_t n; *s; s += n + (s[n] == '\n')) {
         n = strcspn(s, "\n");
         if (n) snprintf(lines[written++ % GL_ROWS], sizeof lines[0], "%.*s", (int)n, s);
@@ -54,6 +72,38 @@ static void screen(void) {                                       /* only the mai
     OSUnlockMutex(&m);
     if (gl_text(rows, (int)n)) drawn = all;
 }
+
+/* ---- the lock of malloc, instead of the library's: that one stops its processor while it waits, and if the thread that
+ * has it breaks, the three stop for ever without a word. Here who waits lets the others go on, and it is known who has it.
+ * The linker puts these two in the place of the C library's (--wrap). */
+static OSSpinLock heap;
+static OSThread *volatile heap_by;
+static volatile OSTime heap_since;
+static volatile int heap_deep;
+struct _reent;
+void __wrap___malloc_lock(struct _reent *r);
+void __wrap___malloc_unlock(struct _reent *r);
+void __wrap___malloc_lock(struct _reent *r) {
+    (void)r;
+    for (unsigned n = 1; !OSUninterruptibleSpinLock_TryAcquire(&heap); n++)
+        if (n % 256 == 0 && OSIsInterruptEnabled()) OSSleepTicks(OSMicrosecondsToTicks(50));
+    if (!heap_deep++) { heap_since = OSGetSystemTime(); heap_by = OSGetCurrentThread(); }
+}
+void __wrap___malloc_unlock(struct _reent *r) {
+    (void)r;
+    if (!--heap_deep) heap_by = 0;
+    OSUninterruptibleSpinLock_Release(&heap);
+}
+static int heap_stuck(void) {                                    /* for how many seconds, and it tells by whom */
+    OSThread *t = heap_by;
+    const int s = t ? (int)OSTicksToSeconds(OSGetSystemTime() - heap_since) : 0;
+    if (s < 2 || s > 1 << 20) return 0;
+    if (s > 4 && s % 30) return s;
+    say("somebody has been asking for memory for %d seconds:", s);
+    guest_asked(threads_block((uint32_t)(uintptr_t)t->stackEnd + 64), 6);
+    return s;
+}
+
 static void missing(const char *name) { say("not provided: %s", name); }
 static void state_of_things(void) {
     struct mallinfo a = mallinfo();
@@ -62,7 +112,7 @@ static void state_of_things(void) {
 }
 
 /* ---- crashes: the callback only takes notes and sets the broken thread aside; a thread of its own writes them */
-static struct { const char *what; unsigned core; uint32_t pc, lr, sp, at, r[32]; } crash;
+static struct { const char *what; int asking; unsigned core; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
 static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
@@ -92,9 +142,16 @@ static void crash_path(void) {                                   /* who called t
         sp = up;
     }
 }
-static int report(int n, void *p) {
+static void warm(void) {                                         /* the C library asks for memory the first time that each thread uses it */
+    char s[8];
+    snprintf(s, sizeof s, "%d", 1);
+}
+static int report(int n, void *p) {                              /* it is made at the start, and waits for its time */
     (void)n; (void)p;
+    warm();
+    while (!crash.what) OSSuspendThread(&reporter);
     crash_line();
+    if (crash.asking) say("  it was asking for memory, or giving it back");
     crash_path();
     guest_where(crash.pc, 0, 1);
     guest_where(crash.lr, crash.sp, 24);
@@ -109,8 +166,8 @@ static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
         gl_crashed();
         over = 1;
+        while (heap_by == OSGetCurrentThread() && heap_deep) { __wrap___malloc_unlock(0); crash.asking = 1; }   /* the others need it */
         crash.what = what; crash.core = OSGetCoreId(); crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
-        OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
         OSResumeThread(&reporter);
     }
     OSSuspendThread((OSThread *)o);
@@ -121,6 +178,7 @@ static BOOL crash_code(OSContext *o) { return crashed("code", o); }
 static BOOL crash_program(OSContext *o) { return crashed("instruction", o); }
 static BOOL crash_align(OSContext *o) { return crashed("alignment", o); }
 static void watch(void) {
+    if (OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY)) OSResumeThread(&reporter);
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI, crash_data);
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, crash_code);
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, crash_program);
@@ -137,9 +195,16 @@ static uint8_t teller_stack[64 << 10] __attribute__((aligned(16)));
 static volatile uint32_t looks;
 static int telling(int n, void *p) {
     (void)n; (void)p;
+    warm();
     for (uint32_t since = 0, k = 1, still = 0, was = 0;; k++) {
         OSSleepTicks(OSSecondsToTicks(1));
         if (over) return 0;
+        if (heap_stuck()) { if (k % 30 == 0) threads_report(say); continue; }
+        if (k > 285 && k < 345) {                                /* three times everything stopped at this time, whatever was being played */
+            char s[400] = "";
+            threads_brief(s, sizeof s);
+            say("second %u, frame %u:%s", (unsigned)k, game_frames(), s);
+        }
         const uint32_t now = looks;
         still = now == was ? still + 1 : 0; was = now;
         if (still == 4 || still == 20) { say("the main thread has done nothing for %u seconds", (unsigned)still); threads_report(say); }
@@ -225,9 +290,10 @@ int main(void) {
     WHBProcInit();
     OSInitMutex(&m);
     int card = WHBMountSdCard();
+    files = FSAAddClient(NULL);
     snprintf(guest_root, sizeof guest_root, "%s/pvz2", card ? WHBGetSdCardMountPath() : "fs:/vol/nowhere");
     if (card) { mkdir(guest_root, 0777); snprintf(path, sizeof path, "%s/pvz2.txt", WHBGetSdCardMountPath()); }
-    FILE *f = card ? fopen(path, "w") : 0;
+    FILE *f = card && files > 0 ? fopen(path, "w") : 0;
     if (f) writes = !fclose(f);
     say("PvZ2 Reflourished on the Wii U: the start");
     say("%u MiB of memory", (unsigned)MEMGetSizeForMBlockExpHeap((char *)sbrk(0) - mallinfo().arena) >> 20);
@@ -235,6 +301,7 @@ int main(void) {
     host_say = line;
     host_halt = halted;
     watch();
+    IMDisableDim();                                              /* it would begin after five minutes: who only touches the screen presses no button */
     OSSetThreadPriority(OSGetCurrentThread(), 15);               /* it does little, and the threads that it shares its core with a lot */
     int screens = gl_start();
     if (!screens) say("there are no graphics");

@@ -57,6 +57,8 @@ extern void (*host_halt)(void);                                  /* what a threa
 void guest_where(uint32_t pc, uint32_t sp, int most);            /* says which guest functions a PowerPC stack is in */
 void guest_asked(uint32_t block, int most);                      /* says what a thread asked of Android last */
 void guest_note(uint32_t pc, uint32_t block, uint32_t who);      /* where the time goes: one look at a thread */
+const char *guest_last(uint32_t block);                          /* what it asked of Android last */
+void threads_brief(char *s, uint32_t n);                         /* the same of every thread, in a line */
 #define NOTE_WAITS (1u << 31)                                    /* with who: it is not running */
 void guest_noted(uint32_t looks, int most);                      /* says where the threads were most since the last time */
 extern uint32_t threads_fixed, threads_fixed_to;                 /* the thread that runs this guest function is made for this core of the console */

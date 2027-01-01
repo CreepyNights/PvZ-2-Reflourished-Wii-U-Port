@@ -33,6 +33,7 @@ $(O)/%.o: %.cc ../runtime/guest.h ../runtime/host.h
 $(O)/libc.o: ../build/libc/expected.txt
 ../build/a64game.elf: OFILES = $(GAME)
 ../build/a64game.elf: LIBS = -lcafeglsl -lz -lwut -lstdc++ -lm
+../build/a64game.elf: LDFLAGS += -Wl,--wrap=__malloc_lock,--wrap=__malloc_unlock
 ../build/a64game.elf: $(GAME)
 $(O)/gl.o: gl.h font.h ../runtime/gl_common.h ../runtime/shader_text.h ../runtime/texels.h
 $(O)/keyboard.o: keyboard.h font.h

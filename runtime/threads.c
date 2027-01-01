@@ -296,6 +296,12 @@ void threads_report(void (*say)(const char *fmt, ...)) {
         say("waiting at %x (image + %x) while %x; now %x", (unsigned)w->at, (unsigned)(w->at - guest_base), (unsigned)w->value, (unsigned)*WORD(w->at));
 }
 
+void threads_brief(char *s, uint32_t n) {                        /* without locks */
+    uint32_t used = 0;
+    for (Thread *t = threads; t && used < n; t = t->next) if (!t->finished)
+        used += (uint32_t)snprintf(s + used, n - used, " %u %s%s", (unsigned)t->id, guest_last(t->tls), t->next ? "," : "");
+}
+
 void threads_look(void) {
 #ifdef __WIIU__
     if (!threads || !OSTryLockMutex(&big)) return;               /* before there are any, there is no lock either */

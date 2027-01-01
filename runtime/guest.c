@@ -155,6 +155,11 @@ void guest_asked(uint32_t block, int most) {
         if (e->k < guest_import_count) host_sayf("  %s %s(%x, %x, %x)%s%s%s%s", k ? "before that" : "last call", guest_imports[e->k].name, (unsigned)e->x[0], (unsigned)e->x[1], (unsigned)e->x[2], t0 ? "  " : "", t0 ? s[0] : "", t1 ? "  " : "", t1 ? s[1] : "");
     }
 }
+const char *guest_last(uint32_t block) {
+    const Asked *a = PTR(Asked, block + ASKED_AT);
+    const uint32_t k = a->k ? a[1 + a->k % 15].k : ~0u;
+    return k < guest_import_count ? guest_imports[k].name : "?";
+}
 /* Where the time goes: somebody looks many times a second at the threads that could go on, and notes what each was at; now and
  * then another thread sums it up. Each has its own half of the notes. */
 #define NOTES 4096

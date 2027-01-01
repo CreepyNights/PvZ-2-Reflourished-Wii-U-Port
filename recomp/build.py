@@ -167,7 +167,7 @@ def main():
         f.write("\n".join(os.path.basename(x[2]) for x in sorted(plan, key=lambda x: os.path.basename(x[2]).startswith(("part", "tables")))))
     scripts(d, obj)
     try:
-        sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "@link.rsp",
+        sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "-Wl,--wrap=__malloc_lock,--wrap=__malloc_unlock", "@link.rsp",
            f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", f"-L{cafe}/lib", "-lcafeglsl", "-lz", "-lwut", "-lstdc++", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
         sizes = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", "-A", f"{out}.elf")
         code = int(re.search(r"^\.text\s+(\d+)", sizes, re.M)[1])

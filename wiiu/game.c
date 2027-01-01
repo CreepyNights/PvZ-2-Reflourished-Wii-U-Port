@@ -4,6 +4,7 @@
 #include "gl.h"
 #include "host.h"
 #include "sound.h"
+#include <coreinit/debug.h>
 #include <coreinit/exception.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
@@ -60,25 +61,50 @@ static void state_of_things(void) {
 static struct { const char *what; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
+static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
 static void halted(void) {
     gl_crashed();
+    over = 1;
     say("the game has stopped: press HOME to leave");
     for (;;) OSSleepTicks(OSMillisecondsToTicks(1000));
 }
+static void crash_line(void) {
+    char in[120] = "", from[120] = "";                           /* of the console's libraries; what is the game's comes after */
+    OSGetSymbolName(crash.pc, in, sizeof in); OSGetSymbolName(crash.lr, from, sizeof from);
+    in[sizeof in - 1] = from[sizeof from - 1] = 0;
+    say("crash: %s at %#x, address %#x, in %s", crash.what, (unsigned)crash.pc, (unsigned)crash.at, in);
+    say("  from %#x, %s", (unsigned)crash.lr, from);
+}
+static void crash_path(void) {                                   /* who called that function of the console */
+    uint32_t sp = crash.sp;
+    for (int k = 0; k < 6 && !(sp & 3) && host_readable(sp, 8); k++) {
+        const uint32_t up = *(const uint32_t *)(uintptr_t)sp;
+        if (up <= sp || up - sp > 16u << 20 || up & 3 || !host_readable(up, 8)) break;
+        const uint32_t at = ((const uint32_t *)(uintptr_t)up)[1];
+        char s[120] = "";
+        OSGetSymbolName(at, s, sizeof s);
+        s[sizeof s - 1] = 0;
+        say("  by %#x, %s", (unsigned)at, s);
+        sp = up;
+    }
+}
 static int report(int n, void *p) {
     (void)n; (void)p;
-    say("crash: %s at %#x (from %#x), address %#x", crash.what, (unsigned)crash.pc, (unsigned)crash.lr, (unsigned)crash.at);
+    crash_line();
+    crash_path();
     guest_where(crash.pc, 0, 1);
     guest_where(crash.lr, crash.sp, 24);
     for (const uint32_t *r = crash.r; r < crash.r + 32; r += 8) say("  r%d: %08x %08x %08x %08x %08x %08x %08x %08x", (int)(r - crash.r), (unsigned)r[0], (unsigned)r[1], (unsigned)r[2], (unsigned)r[3], (unsigned)r[4], (unsigned)r[5], (unsigned)r[6], (unsigned)r[7]);
     guest_asked(threads_block(crash.sp), 15);
     state_of_things();
+    crash_line();                                                /* again: the screen only has the last lines */
     say("the game has stopped: press HOME to leave");
     return 0;
 }
 static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
         gl_crashed();
+        over = 1;
         crash.what = what; crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSCreateThread(&reporter, (OSThreadEntryPointFn)report, 0, NULL, reporter_stack + sizeof reporter_stack, sizeof reporter_stack, 10, OS_THREAD_ATTRIB_AFFINITY_ANY);
         OSResumeThread(&reporter);
@@ -167,7 +193,7 @@ int main(void) {
         if (f != before) {
             if (!before || f >= next) { say("%u frames made", f); state_of_things(); next = f * 4; }
             before = f; since = OSGetTime(); told = 0;
-        } else if (ok && ms > 30000 * (told + 1) && told < 10) {
+        } else if (ok && !over && ms > 30000 * (told + 1) && told < 10) {
             say("no new frame for %d seconds", 30 * ++told);
             state_of_things();
             if (told == 1 || told == 4 || told == 10) threads_report(say);

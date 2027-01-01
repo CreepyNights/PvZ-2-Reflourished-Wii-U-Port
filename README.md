@@ -83,6 +83,10 @@ resultado contiene código del juego: es para tu consola, no para compartir.
   también, dentro de un programa de 72 MiB. Mientras no se lanza nada cuestan un 0,04 % de instrucciones; en una muestra de
   OpenCV, un 4,5 % más de código y un 10 % más de compilación. En un programa con 200 000 funciones, el primer error tarda 0,3 s,
   y los demás, alrededor de una milésima.
+- `python3 bench/carrytest.py` comprueba que las cuentas de 64 bits aguantan una interrupción detrás de cada instrucción. El
+  procesador las hace en dos pasos y, según un registro de la consola, una interrupción entre los dos puede perder lo que
+  «se lleva» la suma: una lista no termina nunca y el juego se cierra. `recomp/carry.py` lo evita retocando el ensamblador de
+  GCC. Sin él, el mismo ensayo da 6357 resultados malos de 20 736.
 - `python3 bench/gametest.py` arranca un juego de mentira, con las cuatro librerías y el orden de Android,
   mediante `runtime/game.c`.
 - `python3 bench/scene.py` dibuja en el PC una imagen con 40 pruebas de OpenGL ES 2 (texturas de cada tipo, mezclas,
@@ -123,7 +127,8 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 ## Falta
 
 1. Jugar niveles sin que se trabe. `pvz2.txt`, en la SD, dice hasta dónde llega el juego y qué pide por primera vez. Cada 30
-   segundos anota además la velocidad, la memoria y las funciones en las que pasa más tiempo.
+   segundos anota además la velocidad, la memoria y las funciones en las que pasa más tiempo. Lo de `carry.py` explica dos de
+   los cierres vistos, pero falta confirmarlo en la consola.
 2. Que cargue antes: la primera imagen tarda más de 30 segundos.
 3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y

@@ -38,6 +38,7 @@ wiiu: build/kernels_a64.c build/libc/expected.txt build/game/game_a64.c build/ca
 
 # every check: about four minutes on four cores
 check: test
+	python3 bench/carrytest.py
 	python3 bench/insn.py
 	python3 bench/blind.py
 	python3 bench/fuzz.py 100

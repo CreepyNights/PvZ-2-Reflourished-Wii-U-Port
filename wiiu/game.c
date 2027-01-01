@@ -303,6 +303,18 @@ static void input(void) {
     if (back && !(s.hold & VPAD_BUTTON_B)) { game_key(BACK, 0); back = 0; }
 }
 
+/* Do interruptions spoil the carry (see recomp/carry.py) or what takes its place, cr5? For the log */
+static void carries(const char *when) {
+    unsigned lost = 0, lost5 = 0, tries = 0;
+    for (const OSTime end = OSGetTime() + OSMillisecondsToTicks(200); OSGetTime() < end;) for (int k = 0; k < 1000; k++, tries++) {
+        uint32_t x, cr;
+        __asm__ volatile("crset 20\n\taddic %0,%2,-1\n\t.rept 60\n\tnop\n\t.endr\n\tmfxer %0\n\tmfcr %1" : "=&r"(x), "=r"(cr) : "b"(1) : "xer", "cr5");
+        lost += !(x >> 29 & 1);
+        lost5 += !(cr >> 11 & 1);
+    }
+    say("carries %s: %u of %u lost; in cr5, %u", when, lost, tries, lost5);
+}
+
 int main(void) {
     WHBProcInit();
     OSInitMutex(&m);
@@ -324,7 +336,9 @@ int main(void) {
     if (!screens) say("there are no graphics");
     ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, away, NULL, 100);
     ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, back, NULL, 100);
+    carries("before the sound");
     sound_start();
+    carries("with the sound");
     static OSThread th;
     uint32_t size = 8u << 20;                                    /* recompiled code uses more stack than the original */
     void *stack = memalign(16, size);

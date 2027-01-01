@@ -5,11 +5,11 @@
   build.py out/pvz2 --jobs 4        fewer at a time, to keep using the computer
 
 It can be stopped and started again: what is already compiled is kept in out/pvz2/obj."""
-import argparse, concurrent.futures as cf, glob, hashlib, io, os, re, subprocess, sys, tarfile, threading, time, urllib.request
+import argparse, carry, concurrent.futures as cf, glob, hashlib, io, os, re, subprocess, sys, tarfile, threading, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
 RUNTIME = ["guest.c", "imports.c", "libc_text.c", "libc_file.c", "libc_sys.c", "libz.c", "threads.c", "throw.cc", "jni.c", "game.c", "sound.c", "shader_text.c", "texels.c"]
-FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-D__WIIU__", "-D__WUT__"]
+FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-ffixed-cr5", "-D__WIIU__", "-D__WUT__"]
 CAFE = "https://github.com/Exzap/CafeGLSL/releases/download/v1.0.0-rc1/cafeglsl-1.0.0-rc1-wiiu-ppc.tar.xz"   # MIT license
 CAFE_SHA256 = "4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc"
 LIMIT = 50 << 20                                                     # of the 64 MiB that Aroma sets (MochaPayload, max_codesize)
@@ -97,10 +97,10 @@ def main():
     env = dict(os.environ, DEVKITPRO=d, DEVKITPPC=f"{d}/devkitPPC")
     env["PATH"] = os.pathsep.join([f"{d}/devkitPPC/bin", f"{d}/tools/bin"] + ([f"{d}/msys2/usr/bin"] if os.name == "nt" else []) + [env.get("PATH", "")])
 
-    def sh(*c, cwd=None):
+    def sh(*c, cwd=None, most=3000):
         r = subprocess.run(c, capture_output=True, text=True, errors="replace", env=env, cwd=cwd)
         if r.returncode:
-            raise RuntimeError(f"{os.path.basename(c[0])} failed ({r.returncode})\n{(r.stdout + r.stderr)[:3000]}")
+            raise RuntimeError(f"{os.path.basename(c[0])} failed ({r.returncode})\n{(r.stdout + r.stderr)[:most]}")
         return r.stdout
 
     obj = f"{src}/obj"
@@ -109,6 +109,7 @@ def main():
     read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
     guest = read(f"{ROOT}/runtime/guest.h")
     heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h") + glob.glob(f"{ROOT}/wiiu/*.h")))
+    carries = read(f"{ROOT}/recomp/carry.py")
     units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c", f"{ROOT}/wiiu/heap.c", f"{ROOT}/wiiu/keyboard.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
     plan = []
     for u in map(unix, units):
@@ -116,14 +117,14 @@ def main():
         part = name.startswith("part") and mine
         cc = [gcc, *(FLAGS if kind == ".c" else ["-std=gnu++17", *FLAGS[1:]]), f"-O{a.opt}" if part else "-O0" if mine else "-O2", "-w"]
         cc += ["-fexceptions"] * (not part) + [f"-I{unix(ROOT)}/runtime", f"-I{cafe}/include", f"-I{d}/wut/include", f"-I{d}/portlibs/ppc/include"]
-        h = hashlib.sha256(repr((version, cc[1:-4])).encode() + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
+        h = hashlib.sha256(repr((version, cc[1:-4])).encode() + carries + (guest.split(b"/* ---- the translated parts do not use")[0] if part else heads) + read(u))
         if name == "tables":
             h.update(open(f"{src}/image.bin", "rb").read())
         plan.append((u, cc, f"{obj}/{name if mine else 'own_' + name}.{h.hexdigest()[:12]}.o", os.path.getsize(u)))
     todo = [x for x in plan if not os.path.exists(x[2])]
     total, did, t0, lock = sum(x[3] for x in todo) or 1, [0, 0], time.time(), threading.Lock()
     print(f"{len(plan)} files, {len(todo)} to compile, {jobs} at a time" + (" (Ctrl+C stops; the same command goes on)" if todo else ""), flush=True)
-    stop, running = threading.Event(), {}
+    stop, running, left = threading.Event(), {}, []
 
     def slow():                                                      # which files take minutes, so that it does not look stuck
         while not stop.wait(120):
@@ -139,7 +140,27 @@ def main():
         u, cc, o, size = x
         with lock:
             running[u] = time.time()
-        sh(*cc, "-c", u, "-o", o + ".tmp", cwd=src)
+        if u.endswith("/tables.c"):
+            sh(*cc, "-c", u, "-o", o + ".tmp", cwd=src)
+        else:
+            s = o[:-2] + ".s"
+            sh(*cc, "-S", u, "-o", s, cwd=src)
+            with open(s, encoding="utf-8", errors="surrogateescape") as f:
+                text, _, rest = carry.safe(f.read())
+            for again in range(9):
+                with open(s, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+                    f.write(text)
+                try:
+                    sh(gcc, "-mcpu=750", "-meabi", "-mhard-float", "-c", s, "-o", o + ".tmp", cwd=src, most=1 << 20)
+                    break
+                except RuntimeError as e:
+                    text = carry.far(text, str(e))
+                    if again == 8 or text is None:
+                        raise RuntimeError(str(e)[:3000])
+            if rest:
+                with lock:
+                    left.extend(rest)
+            os.remove(s)
         os.replace(o + ".tmp", o)
         with lock:
             del running[u]
@@ -156,9 +177,11 @@ def main():
         ex.shutdown(cancel_futures=True)
         sys.exit(f"\n{str(e) or 'stopped; the same command goes on from here'}")
     stop.set()
+    if left:
+        print(f"\n{len(left)} sums are not safe from interruptions: {', '.join(left[:3])}")
     keep = {os.path.basename(x[2]) for x in plan}
     for n in os.listdir(obj):                                        # objects of earlier versions of the same files
-        if re.fullmatch(r"\w+\.[0-9a-f]{12}\.o(\.tmp)?", n) and n not in keep:
+        if re.fullmatch(r"\w+\.[0-9a-f]{12}\.(o|o\.tmp|s)", n) and n not in keep:
             os.remove(f"{obj}/{n}")
 
     out, t = f"{src}/{re.sub('[^a-z0-9]+', '-', a.name.lower())}", time.time()

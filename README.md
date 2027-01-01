@@ -4,8 +4,8 @@ Recompilador estático de librerías Android ARM64 a Wii U, pensado como base pa
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
 **Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
-su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. Se ha trabado una vez, al usar
-el Tomillo, y aún no se sabe por qué.
+su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. Se ha trabado al usar
+el Tomillo y al salir de un nivel (ahí se quedó sin memoria), y el fondo del mapa de mundos no se ve bien.
 
 ## Por qué hace falta
 

@@ -31,6 +31,10 @@
 
 #define WIDTH 1280                                               /* of the game's picture; the console stretches it to the television */
 #define HEIGHT 720
+#ifndef SCENE_W                                                   /* a texture as large as this is a whole scene */
+#define SCENE_W WIDTH
+#define SCENE_H HEIGHT
+#endif
 #define COMMANDS (4u << 20)
 #define RING (4u << 20)                                          /* the vertices of one frame */
 #define TAG 0x50565a32
@@ -92,7 +96,11 @@ static int busy(uint32_t used) { return used && used + 1 >= now; }
 static void *memory(uint32_t align, uint32_t size) {
     void *p = memalign(align < 256 ? 256 : align, size);
     if (!p) { GX2DrawDone(); dig(now + 1); p = memalign(align < 256 ? 256 : align, size); }
-    if (!p) ONCE(30, size, 0, 0, "no memory for %u bytes", (unsigned)size);
+    static int told;
+    if (!p && told++ < 40) {
+        const struct mallinfo a = mallinfo();
+        host_sayf("gl: no memory for %u bytes; %u MiB in use and %u MiB free in pieces", (unsigned)size, (unsigned)a.uordblks >> 20, (unsigned)a.fordblks >> 20);
+    }
     return p;
 }
 static uint8_t *ring[2];                                         /* one for the frame being made and one for the one before */
@@ -152,6 +160,8 @@ typedef struct {
     GX2ColorBuffer *c;                                           /* once the game draws on it */
     uint32_t used, changed;                                      /* the last frame that needs it; a number of its own for each change */
     int kind, filled, again;                                     /* again: the sampler has to be made anew */
+    int hollow;                                                  /* it has a size and no memory yet */
+    uint32_t begun;                                              /* the last frame that drew on it */
     uint32_t across, down, small, large;                         /* how it repeats, and which filters */
 } Tex;
 static Tex *bound[16], *blank;                                   /* blank: for what is sampled without having been filled */
@@ -178,8 +188,24 @@ static void forget(Tex *x) {                                     /* its picture 
     if (busy(x->used)) bury(x->t.surface.image); else free(x->t.surface.image);
     free(x->c);
     memset(&x->t, 0, sizeof x->t);
-    x->c = 0; x->used = 0; x->filled = 0; x->changed = ++changes;
+    x->c = 0; x->used = 0; x->filled = 0; x->hollow = 0; x->changed = ++changes;
     dirty |= WHERE;
+}
+/* The game asks for each texture twice: empty, in a format of two or four times the size, and at once again with its
+ * packed picture. The empty one only takes memory if something is done with it: 32 MiB at a time were not there. */
+static void hollow(Tex *x, uint32_t w, uint32_t h, int kind) {
+    forget(x);
+    surface(&x->t, w, h, kinds[kind].format, kinds[kind].map, GX2_TILE_MODE_TILED_1D_THIN1, GX2_SURFACE_USE_TEXTURE);
+    x->kind = kind; x->hollow = 1;
+}
+static int solid(Tex *x) {                                       /* whether it has a picture, be it an empty one */
+    if (!x->hollow) return x->t.surface.image != 0;
+    if (!(x->t.surface.image = memory(x->t.surface.alignment, x->t.surface.imageSize))) return 0;
+    x->hollow = 0; x->changed = ++changes;
+    memset(x->t.surface.image, 0, x->t.surface.imageSize);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, x->t.surface.image, x->t.surface.imageSize);
+    GX2InitTextureRegs(&x->t);
+    return 1;
 }
 static int reserve(Tex *x, uint32_t w, uint32_t h, int kind) {
     if (x->t.surface.image && !x->c && x->kind == kind && x->t.surface.width == w && x->t.surface.height == h && !busy(x->used)) return 1;
@@ -229,12 +255,9 @@ static void fill(Tex *x, uint32_t left, uint32_t top, uint32_t w, uint32_t h, co
     all.pixels += w * h / 1000; all.converting += (uint32_t)(OSGetTime() - t);
 }
 static void image(Tex *x, uint32_t w, uint32_t h, int kind, uint32_t pixels) {
-    if (!x || kind == UNKNOWN || !w || !h || w > 8192 || h > 8192 || !reserve(x, w, h, kind)) return;
-    if (pixels) fill(x, 0, 0, w, h, PTR(uint8_t, pixels));
-    else {
-        memset(x->t.surface.image, 0, x->t.surface.imageSize);
-        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, x->t.surface.image, x->t.surface.imageSize);
-    }
+    if (!x || kind == UNKNOWN || !w || !h || w > 8192 || h > 8192) return;
+    if (!pixels) hollow(x, w, h, kind);
+    else if (reserve(x, w, h, kind)) fill(x, 0, 0, w, h, PTR(uint8_t, pixels));
 }
 #define ON_STACK(n) ldu32(X(31) + 8 * (n))                       /* arguments from the ninth on */
 I(image) {
@@ -255,10 +278,10 @@ I(piece) {
     SEE_PIECE;
     Tex *x = bound[unit];
     const uint32_t left = X(2), top = X(3), w = X(4), h = X(5), from = ON_STACK(0);
-    if (X(0) != 0x0de1 || X(1) || !x || !x->t.surface.image || !from || !w || !h) return;
+    if (X(0) != 0x0de1 || X(1) || !x || !(x->t.surface.image || x->hollow) || !from || !w || !h) return;
     if (left > x->t.surface.width || w > x->t.surface.width - left || top > x->t.surface.height || h > x->t.surface.height - top) return;
     if (x->c || PACKED(x->kind) || kind_of(X(6), X(7)) != x->kind) { ONCE(34, x->kind, X(6), X(7), "a piece that does not fit its texture (%d)", x->kind); return; }
-    if (!enter()) { leave(); return; }
+    if (!enter() || !solid(x)) { leave(); return; }
     if (busy(x->used)) {                                         /* what was already drawn needs the old picture: go on with a copy */
         void *copy = memory(x->t.surface.alignment, x->t.surface.imageSize);
         if (!copy) { leave(); return; }
@@ -550,7 +573,7 @@ static uint32_t cutting, blending, testing, culling, writing = 1, mask = 15, ble
 
 static GX2ColorBuffer *as_target(Tex *x) {                       /* the GPU can only draw on some of the ways of laying out a texture */
     if (x->c) return x->c;
-    if (!x->t.surface.image) return 0;
+    if (!x->t.surface.image && !x->hollow) return 0;
     GX2ColorBuffer *b = calloc(1, sizeof *b);
     if (!b) return 0;
     GX2Texture t, old = x->t;
@@ -568,7 +591,7 @@ static GX2ColorBuffer *as_target(Tex *x) {                       /* the GPU can 
         GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE, t.surface.image, t.surface.imageSize);
     }
     bury(old.surface.image);
-    x->t = t; x->c = b; x->used = now; x->changed = ++changes;
+    x->t = t; x->c = b; x->hollow = 0; x->used = now; x->changed = ++changes;
     return b;
 }
 /* The first row of a texture is the lowest one for OpenGL, and the top one for the GPU: on a texture everything is drawn upside down. */
@@ -792,7 +815,7 @@ static void note_draw(uint32_t mode, uint32_t first, uint32_t count) {
         const Tex *x = bound[using->units[k]];
         uint32_t n = 1;
         while (n < things_n && !(things[n].kind == TEXTURE && things[n].p == x)) n++;
-        if (!x || !x->t.surface.image) note(", NO TEXTURE"); else note(", texture %u %ux%u kind %d%s", (unsigned)n, (unsigned)x->t.surface.width, (unsigned)x->t.surface.height, x->kind, x->filled || x->c ? "" : " EMPTY");
+        if (!x || !(x->t.surface.image || x->hollow)) note(x && x->t.surface.width ? ", NO MEMORY" : ", NO TEXTURE"); else note(", texture %u %ux%u kind %d%s", (unsigned)n, (unsigned)x->t.surface.width, (unsigned)x->t.surface.height, x->kind, x->filled || x->c ? "" : " EMPTY");
     }
     const __typeof__(arrays[0]) *a = &arrays[0], *b = &arrays[1];   /* in this game: where, and the color */
     if (a->on && a->bytes >= 8 && (a->format & 31) >= GX2_ATTRIB_TYPE_32_32_FLOAT && count) {
@@ -807,6 +830,11 @@ static void note_draw(uint32_t mode, uint32_t first, uint32_t count) {
     if (b->on && b->bytes == 4) note(", color %08x", (unsigned)__builtin_bswap32(ldu32(b->at + first * b->stride)));
     note("\n");
 }
+static uint32_t notes_due[2], notes_times;
+static void notes_about(uint32_t n, unsigned took) {              /* something long was loaded: when it is on the screen, its frame is written */
+    if (took > 700 && n > 100 && notes_times < 20) { notes_due[0] = n + 60; notes_due[1] = n + 240; }
+    for (int k = 0; k < 2; k++) if (n == notes_due[k]) { notes_times++; gl_inspect(); }
+}
 void gl_inspect(void) { if (!notes_wanted) notes_wanted = 1; }
 static void notes_turn(void) {                                   /* between two frames */
     if (notes_wanted == 2) { host_sayf("gl: all of one frame, %u draws:", (unsigned)notes_draws); host_say(notes); notes_wanted = 0; }
@@ -814,13 +842,13 @@ static void notes_turn(void) {                                   /* between two 
 }
 
 static int stale = 1;                                            /* the screen still has the picture of the frame before */
-static void start_screen(void);
+static void start(void);
 static void draw(uint32_t mode, uint32_t first, uint32_t count) {
     static const GX2PrimitiveMode modes[] = { GX2_PRIMITIVE_MODE_POINTS, GX2_PRIMITIVE_MODE_LINES, GX2_PRIMITIVE_MODE_LINE_LOOP, GX2_PRIMITIVE_MODE_LINE_STRIP, GX2_PRIMITIVE_MODE_TRIANGLES, GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, GX2_PRIMITIVE_MODE_TRIANGLE_FAN };
     Program *p = using;
     if (notes_wanted == 2) note_draw(mode, first, count);
     if (!p || !p->pair || !count || mode > 6 || !where()) return;
-    if (stale && target == &screen) { start_screen(); where(); }
+    start();
     const GX2FetchShader *f = feed(p, first, count);
     if (!f) return;
     apply();
@@ -837,7 +865,7 @@ static void draw(uint32_t mode, uint32_t first, uint32_t count) {
     for (uint32_t k = 0; k < p->pair->p.samplerVarCount; k++) {
         Tex *x = bound[p->units[k]];
         const uint32_t to = p->pair->p.samplerVars[k].location;
-        if (!x || !x->t.surface.image) x = blank;
+        if (!x || !solid(x)) x = blank;
         if (x->again) sampler(x);
         x->used = now;
         if (given_textures[to & 15] == x->changed) continue;
@@ -894,17 +922,24 @@ static void paste(const Own *o, Tex *x, const float corners[16]) {   /* a textur
 }
 /* Android does not promise that a frame finds the one before on the screen. Here it always would, and it would be seen
  * wherever the game draws nothing, or something transparent: it starts black, as soon as the game draws on it. */
-static void start_screen(void) {
-    static const float black[4] = { 0, 0, 0, 1 }, corners[16] = { -1, -1, 1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1 };
-    stale = 0;
-    GX2SetScissor(0, 0, WIDTH, HEIGHT);
-    GX2SetPixelUniformReg(0, 4, black);
-    cover(&wipe, &screen, 15, 1, corners);
+static void start(void) {                                        /* the same for the texture where the game makes its scene, the size of the screen */
+    static const float black[2][4] = { { 0, 0, 0, 1 }, { 0, 0, 0, 0 } }, corners[16] = { -1, -1, 1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1 };
+    Tex *x = target_texture;
+    if (x) {
+        if (x->begun == now || target->surface.width < SCENE_W || target->surface.height < SCENE_H) return;
+        x->begun = x->used = now;
+    } else if (!stale) return;
+    else stale = 0;
+    GX2SetScissor(0, 0, target->surface.width, target->surface.height);
+    GX2SetPixelUniformReg(0, 4, black[x != 0]);
+    cover(&wipe, target, 15, !x, corners);
+    where();
 }
 I(clear) {                                                       /* as a rectangle it respects the scissor and the masks */
+    ONCE(39, U(0), frame != 0, cutting, "clears %x%s%s", U(0), frame ? " of a texture" : "", cutting ? ", only a part" : "");
     if (notes_wanted == 2) { note_where("clear"); note(", what %x, color %d %d %d %d\n", U(0), (int)(255 * wipe_color[0]), (int)(255 * wipe_color[1]), (int)(255 * wipe_color[2]), (int)(255 * wipe_color[3])); }
     if (enter() && where()) {
-        if (stale && target == &screen) { start_screen(); where(); }
+        start();
         const uint32_t colors = X(0) & 0x4000 ? mask : 0;
         const int depths = X(0) & 0x100 && writing && target == &screen;
         const float z = 2 * wipe_depth - 1, corners[16] = { -1, -1, z, 1, 1, -1, z, 1, -1, 1, z, 1, 1, 1, z, 1 };
@@ -1084,6 +1119,7 @@ void gl_frame(uint32_t n) {
     static OSTime last;
     const OSTime t = OSGetTime();
     if (last && t - last > longest) longest = t - last;
+    if (last) notes_about(n, ms(t - last));
     last = t;
     all.frames = n; all.draws += draws; all.vertices += vertices; all.textures += textures;
     frame_done(n);
@@ -1101,7 +1137,10 @@ void gl_tell(void) {
 /* ---- the main thread's side */
 static void hold(void) {                                         /* the game stops at its next call; if it broke in one, it is still there */
     wanted = 1;
-    for (int k = 0; inside && !(crashed && k > 50); k++) nap();
+    for (int k = 0; inside && !(crashed && k > 50); k++) {
+        if (k == 2000) host_say("gl: waiting for the game to let go of the GPU");   /* 4 seconds */
+        nap();
+    }
 }
 void gl_over(const uint32_t *pixels, unsigned changed) {
     for (int k = 0; k < GL_BANDS; k++) if (changed >> k & 1) over_new[k] = 1;

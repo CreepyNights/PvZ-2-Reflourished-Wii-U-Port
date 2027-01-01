@@ -11,11 +11,13 @@
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <coreinit/memexpheap.h>
 #include <malloc.h>
 #include <proc_ui/procui.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vpad/input.h>
 #include <whb/proc.h>
 #include <whb/sdcard.h>
@@ -55,7 +57,7 @@ static void screen(void) {                                       /* only the mai
 static void missing(const char *name) { say("not provided: %s", name); }
 static void state_of_things(void) {
     struct mallinfo a = mallinfo();
-    say("%u MiB in use, %u frames, %u MiB read from files in %u times and %u ms, %u C++ exceptions", (unsigned)a.uordblks >> 20, game_frames(),
+    say("%u MiB in use of %u taken, %u frames, %u MiB read from files in %u times and %u ms, %u C++ exceptions", (unsigned)a.uordblks >> 20, (unsigned)a.arena >> 20, game_frames(),
         (unsigned)(host_read >> 20), (unsigned)host_reads, (unsigned)(host_read_time / 1000000), (unsigned)host_thrown);
 }
 
@@ -135,10 +137,13 @@ static uint8_t teller_stack[64 << 10] __attribute__((aligned(16)));
 static volatile uint32_t looks;
 static int telling(int n, void *p) {
     (void)n; (void)p;
-    for (uint32_t since = 0;;) {
-        OSSleepTicks(OSSecondsToTicks(30));
+    for (uint32_t since = 0, k = 1, still = 0, was = 0;; k++) {
+        OSSleepTicks(OSSecondsToTicks(1));
         if (over) return 0;
         const uint32_t now = looks;
+        still = now == was ? still + 1 : 0; was = now;
+        if (still == 4 || still == 20) { say("the main thread has done nothing for %u seconds", (unsigned)still); threads_report(say); }
+        if (k % 30) continue;
         state_of_things();
         gl_tell();
         guest_noted(now - since, 16);
@@ -225,6 +230,7 @@ int main(void) {
     FILE *f = card ? fopen(path, "w") : 0;
     if (f) writes = !fclose(f);
     say("PvZ2 Reflourished on the Wii U: the start");
+    say("%u MiB of memory", (unsigned)MEMGetSizeForMBlockExpHeap((char *)sbrk(0) - mallinfo().arena) >> 20);
     if (!writes) say("the SD card cannot be written");
     host_say = line;
     host_halt = halted;

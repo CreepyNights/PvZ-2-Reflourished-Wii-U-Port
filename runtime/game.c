@@ -470,12 +470,13 @@ unsigned game_frames(void) { return GET(frames); }
 void game_stop(void) { SET(stopping, 1); }
 int game_stopped(void) { return GET(stopped) != 0; }
 
-/* ---- A text of the game's that never ends. Three functions of its typesetter hand over how many letters a character takes
- * and how many glyphs those are, and on the console one of the two came out as millions: the lists of glyphs grew until
- * there was no memory. Here what they give is looked at; what can not be is told, with what it came from, and replaced. */
-enum { MOST = 32, TEXT_LETTERS = 0x1823078, TEXT_GLYPHS = 0x18027fc, TEXT_APPEND = 0x1822a54 };   /* each of their arrays has room for 32 */
-static uint32_t letters, glyphs, append_glyphs, faults;
-static int text_fault(const char *what) { if (faults++ < 6) { SAY("text: %s", what); return 1; } return faults % 1000 == 0; }
+/* ---- A text of the game's that never ends. On the console the typesetter sometimes went through millions of letters, until
+ * there was no memory: more than it had noted down itself, as it keeps 24 bytes for each letter. So both numbers are compared
+ * before the letters are gone through, and again at each of them; the smaller one is right, and the log gets what there was. */
+enum { TEXT_SHAPE = 0x17ffd88, TEXT_RUN = 0x1823204, TEXT_LETTERS = 0x1823078, TEXT_GLYPHS = 0x1822f44 };
+static uint32_t shape_text, text_faults;
+static uint32_t text_end(uint32_t me) { uint32_t from = (uint32_t)ldu64(me + 0x5e8); return from == me + 0x5f1 ? from + 2 * ldu8(me + 0x5f0) : (uint32_t)ldu64(me + 0x5f0); }   /* a short one is kept inside */
+static uint32_t text_noted(uint32_t me) { return ((uint32_t)ldu64(me + 0x618) - (uint32_t)ldu64(me + 0x610)) / 24; }
 static void text_numbers(const char *what, uint32_t at, unsigned n) {
     char s[200];
     int k = 0;
@@ -483,46 +484,39 @@ static void text_numbers(const char *what, uint32_t at, unsigned n) {
     for (unsigned i = 0; i < n && k < (int)sizeof s - 12; i++) k += snprintf(s + k, sizeof s - (size_t)k, " %08x", (unsigned)ldu32(at + 4 * i));
     SAY("  %s %#x:%s", what, (unsigned)at, s);
 }
-static void text_letters(Ctx *c) {                               /* of character x1, in x3, and how many in *x4 */
-    const uint32_t me = (uint32_t)c->x[0], which = (uint32_t)c->x[1], to = (uint32_t)c->x[3], n = (uint32_t)c->x[4];
-    guest_call(c, letters);
-    const uint64_t many = ldu64(n);
-    if (many <= MOST) return;
-    const uint32_t from = (uint32_t)ldu64(me + 0x5e8) + 2 * which;
-    if (text_fault("the letters of a character")) { SAY("  character %u: %08x%08x letters", (unsigned)which, (unsigned)(many >> 32), (unsigned)many); text_numbers("the text from there", from, 8); text_numbers("the letters", to, 8); }
-    stu16(to, ldu16(from));                                      /* the character as it is */
-    stu64(n, 1);
+static void text_fault(Ctx *c, const char *when, uint32_t me, uint32_t now, uint32_t to) {
+    if (text_faults++ >= 6) return;
+    SAY("text: %s letter %u of %u, and %u are noted down; the typesetter is at %#x and the stack at %#x", when, (unsigned)now, (unsigned)to, (unsigned)text_noted(me), (unsigned)me, (unsigned)c->x[31]);
+    text_numbers("its text", me + 0x5e0, 16); text_numbers("its runs", me + 0x550, 16); text_numbers("its places", me + 0x590, 16);
+    const uint32_t run = (uint32_t)ldu64(me + 0x550);
+    text_numbers("the run", run, 16);
+    text_numbers("the letters", (uint32_t)ldu64(me + 0x5e8), 16);
+    if (run && host_readable(run, 64)) text_numbers("the original", (uint32_t)ldu64(run + 0x20), 16);
 }
-static void text_glyphs(Ctx *c) {                                /* of x2 letters in x1, as x3 says; they are added in x4, *x5 counts them, and it returns how many letters that was */
-    const uint32_t from = (uint32_t)c->x[1], info = (uint32_t)c->x[3], to = (uint32_t)c->x[4], n = (uint32_t)c->x[5];
-    const uint64_t many = c->x[2], before = ldu64(n);
-    guest_call(c, glyphs);
-    const uint64_t took = c->x[0], now = ldu64(n);
-    if (took >= 1 && took <= many && now >= before && now - before <= MOST) return;
-    if (text_fault("the glyphs of some letters")) {
-        SAY("  of %u letters it took %08x%08x, and there were %u glyphs and now %08x%08x", (unsigned)many, (unsigned)(took >> 32), (unsigned)took, (unsigned)before, (unsigned)(now >> 32), (unsigned)now);
-        text_numbers("the letters", from, 4); text_numbers("how they are", info, 6); text_numbers("the glyphs", to, 4);
-        const uint32_t font = host_readable(info, 24) ? (uint32_t)ldu64(info + 8) : 0;
-        text_numbers("the font", font, 16);
-        if (font && host_readable(font, 8)) SAY("  the font's functions are at %#x of the game", (unsigned)((uint32_t)ldu64(font) - guest_base));
+static void text_shape(Ctx *c) {
+    const uint32_t me = (uint32_t)c->x[0], from = (uint32_t)ldu64(me + 0x5e8), long_ = (text_end(me) - from) / 2, noted = text_noted(me);
+    if (long_ != noted) {
+        text_fault(c, "before", me, 0, long_);
+        if (long_ > noted) { if (from == me + 0x5f1) stu8(me + 0x5f0, (uint8_t)noted); else stu64(me + 0x5f0, from + 2 * noted); }
     }
-    if (now < before || now - before > MOST) stu64(n, before);
-    if (took < 1 || took > many) c->x[0] = many;
+    guest_call(c, shape_text);
 }
-static void text_append(Ctx *c) {                                /* x6 glyphs */
-    if (c->x[6] > MOST) {
-        if (text_fault("glyphs to add")) { SAY("  %08x%08x, for character %u", (unsigned)(c->x[6] >> 32), (unsigned)c->x[6], (unsigned)c->x[1]); text_numbers("the letters", (uint32_t)c->x[3], 4); text_numbers("the glyphs", (uint32_t)c->x[5], 4); }
-        c->x[6] = 0;
+static void text_run(Ctx *c) {                                   /* in place of theirs: letters x1 to x2, one by one */
+    const uint32_t me = (uint32_t)c->x[0], to = (uint32_t)c->x[2], sp = (uint32_t)c->x[31] - 128;
+    for (uint32_t k = (uint32_t)c->x[1]; k < to; k++) {
+        if (k >= text_noted(me)) { text_fault(c, "at", me, k, to); break; }
+        Ctx d = *c;
+        d.x[31] = sp; d.x[0] = me; d.x[1] = k; d.x[3] = sp + 16; d.x[4] = sp;
+        guest_call(&d, guest_base + TEXT_LETTERS);
+        d.x[31] = sp; d.x[0] = me; d.x[1] = k; d.x[2] = 1; d.x[3] = sp + 16; d.x[4] = ldu64(sp);
+        guest_call(&d, guest_base + TEXT_GLYPHS);
     }
-    guest_call(c, append_glyphs);
 }
 static void watch_text(void) {
-    static const struct { uint32_t at, first; } same[] = { { TEXT_APPEND, 0xd102c3ff }, { 0x1822f44, 0xd10343ff }, { 0x1823204, 0xd10203ff } };
+    static const struct { uint32_t at, first; } same[] = { { TEXT_SHAPE, 0xd10243ff }, { TEXT_RUN, 0xd10203ff }, { TEXT_GLYPHS, 0xd10343ff } };
     for (unsigned k = 0; k < sizeof same / sizeof *same; k++) if (same[k].at >= guest_image_size || ldu32(guest_base + same[k].at) != same[k].first) { SAY("text: another version of the game, it is not watched"); return; }
-    letters = guest_hook(guest_base + TEXT_LETTERS, guest_export(text_letters));
-    glyphs = guest_hook(guest_base + TEXT_GLYPHS, guest_export(text_glyphs));
-    append_glyphs = guest_hook(guest_base + TEXT_APPEND, guest_export(text_append));
-    SAY("text: watched, %d %d %d", letters != 0, glyphs != 0, append_glyphs != 0);
+    shape_text = guest_hook(guest_base + TEXT_SHAPE, guest_export(text_shape));
+    SAY("text: watched, %d %d", shape_text != 0, guest_hook(guest_base + TEXT_RUN, guest_export(text_run)) != 0);
 }
 
 int game_start(const GameHost *h) {

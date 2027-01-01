@@ -122,6 +122,15 @@ static void out_at(Out *o, uint32_t at, int left, int right) { (void)o; (void)at
 static void out_done(Out *o, uint32_t from, uint32_t n) { (void)o; (void)from; (void)n; }
 #endif
 
+/* how it goes: what the program hands over, and what becomes of it */
+volatile int sound_beep;                                         /* a note in place of its samples, to know whether the console is heard */
+static volatile uint32_t pieces, loud, loudest, late;
+void sound_tell(void) {
+    for (int k = 0; k < PLAYERS; k++) if (players[k].used == 2)
+        host_sayf("sound: %u pieces, %u of them not silent, the loudest sample %u of 32768; %u samples written, %u played, late %u times; state %d", (unsigned)pieces, (unsigned)loud, (unsigned)loudest,
+            (unsigned)outs[k].written, (unsigned)heard(&outs[k]), (unsigned)late, players[k].state);
+    pieces = loud = loudest = late = 0;
+}
 static int clip(float v) { return v >= 1 ? 32767 : v <= -1 ? -32768 : (int)(v * 32767); }
 static int sample(const Player *p, uint32_t at) { return p->bits == 16 ? (int16_t)ldu16(at) : p->bits == 8 ? (ldu8(at) - 128) * 256 : clip(ldf32(at)); }
 /* A buffer, when its time comes: it returns once it has been handed over. If nothing plays, the clock still runs. */
@@ -133,9 +142,19 @@ static void put(Player *p, Out *o, int real, uint32_t at, uint32_t size) {
         else {
             unsigned waited = 0;
             while ((int32_t)(o->written - heard(o)) > AHEAD && !p->stop && waited < 300) { rest(1000); waited++; }
-            if ((int32_t)(o->written - heard(o)) < 0) o->written = heard(o) + 192;    /* late: go on from now */
+            if ((int32_t)(o->written - heard(o)) < 0) { o->written = heard(o) + 192; late++; }    /* late: go on from now */
             if (waited < 300) {                                  /* otherwise the console has stopped listening, as in the HOME menu */
-                for (uint32_t k = 0; k < part; k++) out_at(o, o->written + k, sample(p, at + k * each), sample(p, at + k * each + (p->channels > 1 ? p->bits / 8 : 0)));
+                uint32_t most = 0;
+                for (uint32_t k = 0; k < part; k++) {
+                    int l = sample(p, at + k * each), r = sample(p, at + k * each + (p->channels > 1 ? p->bits / 8 : 0));
+                    const uint32_t a = (uint32_t)abs(l), b = (uint32_t)abs(r);
+                    if (a > most) most = a;
+                    if (b > most) most = b;
+                    if (sound_beep) l = r = (o->written + k) * 880 / o->rate & 1 ? 6000 : -6000;
+                    out_at(o, o->written + k, l, r);
+                }
+                pieces++; loud += most > 0;
+                if (most > loudest) loudest = most;
                 out_done(o, o->written, part);
                 o->written += part;
             }

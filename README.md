@@ -5,7 +5,8 @@ consola el juego de **tu propio APK**. No contiene ni descarga archivos del jueg
 
 **Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
 su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. El mapa de mundos se ve
-bien. Queda un bloqueo: la consola se para del todo a los cinco minutos de abrir el juego, se haga lo que se haga.
+bien. Quedan bloqueos
+que parecen venir del candado de la memoria (ya cambiado, falta verlo en la consola), y todavía no se oye nada.
 
 ## Por qué hace falta
 

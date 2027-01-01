@@ -12,7 +12,6 @@
 #include <coreinit/filesystem_fsa.h>
 #include <coreinit/interrupts.h>
 #include <coreinit/mutex.h>
-#include <coreinit/spinlock.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/memexpheap.h>
@@ -73,29 +72,42 @@ static void screen(void) {                                       /* only the mai
     if (gl_text(rows, (int)n)) drawn = all;
 }
 
-/* ---- the lock of malloc, instead of the library's: that one stops its processor while it waits, and if the thread that
- * has it breaks, the three stop for ever without a word. Here who waits lets the others go on, and it is known who has it.
- * The linker puts these two in the place of the C library's (--wrap). */
-static OSSpinLock heap;
-static OSThread *volatile heap_by;
+/* ---- the lock of malloc, instead of the library's. That one is taken first and stops the interrupts after: a thread that
+ * loses its turn in between leaves the lock taken, and one of more priority that wants it then waits on the same processor
+ * for ever, and the other two when they ask for memory. Here the interrupts stop first, whoever has it can not lose its
+ * turn, and who waits lets the others go on. The linker puts these two in the place of the C library's (--wrap). */
+static uint32_t heap;                                            /* the thread that has it */
+static int heap_deep;
+static BOOL heap_before;                                         /* whether that thread had interrupts */
 static volatile OSTime heap_since;
-static volatile int heap_deep;
 struct _reent;
 void __wrap___malloc_lock(struct _reent *r);
 void __wrap___malloc_unlock(struct _reent *r);
 void __wrap___malloc_lock(struct _reent *r) {
+    const uint32_t me = (uint32_t)(uintptr_t)OSGetCurrentThread();
     (void)r;
-    for (unsigned n = 1; !OSUninterruptibleSpinLock_TryAcquire(&heap); n++)
-        if (n % 256 == 0 && OSIsInterruptEnabled()) OSSleepTicks(OSMicrosecondsToTicks(50));
-    if (!heap_deep++) { heap_since = OSGetSystemTime(); heap_by = OSGetCurrentThread(); }
+    for (unsigned n = 1;; n++) {
+        const BOOL before = OSDisableInterrupts();
+        if (__atomic_load_n(&heap, __ATOMIC_RELAXED) == me) { heap_deep++; return; }   /* they were stopped already */
+        if (guest_cas32(&heap, 0, me)) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            heap_before = before; heap_deep = 1; heap_since = OSGetSystemTime();
+            return;
+        }
+        OSRestoreInterrupts(before);
+        if (n % 256 == 0 && before) OSSleepTicks(OSMicrosecondsToTicks(50));
+    }
 }
 void __wrap___malloc_unlock(struct _reent *r) {
     (void)r;
-    if (!--heap_deep) heap_by = 0;
-    OSUninterruptibleSpinLock_Release(&heap);
+    if (--heap_deep) return;
+    const BOOL before = heap_before;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&heap, 0, __ATOMIC_SEQ_CST);
+    OSRestoreInterrupts(before);
 }
 static int heap_stuck(void) {                                    /* for how many seconds, and it tells by whom */
-    OSThread *t = heap_by;
+    const OSThread *t = (const OSThread *)(uintptr_t)__atomic_load_n(&heap, __ATOMIC_RELAXED);
     const int s = t ? (int)OSTicksToSeconds(OSGetSystemTime() - heap_since) : 0;
     if (s < 2 || s > 1 << 20) return 0;
     if (s > 4 && s % 30) return s;
@@ -166,7 +178,7 @@ static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
         gl_crashed();
         over = 1;
-        while (heap_by == OSGetCurrentThread() && heap_deep) { __wrap___malloc_unlock(0); crash.asking = 1; }   /* the others need it */
+        if (heap == (uint32_t)(uintptr_t)OSGetCurrentThread()) { heap_deep = 0; __atomic_store_n(&heap, 0, __ATOMIC_SEQ_CST); crash.asking = 1; }   /* the others need it */
         crash.what = what; crash.core = OSGetCoreId(); crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSResumeThread(&reporter);
     }
@@ -211,6 +223,7 @@ static int telling(int n, void *p) {
         if (k % 30) continue;
         state_of_things();
         gl_tell();
+        sound_tell();
         guest_noted(now - since, 16);
         since = now;
     }
@@ -277,6 +290,7 @@ static void input(void) {
 
     const uint32_t pressed = s.hold & ~before;
     before = s.hold;
+    sound_beep = (s.hold & VPAD_BUTTON_L) != 0;
     if (keyboard) {
         unsigned held = ours && down ? KEYS_TOUCH : 0;
         for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;

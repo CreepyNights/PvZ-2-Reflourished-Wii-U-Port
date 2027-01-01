@@ -22,11 +22,13 @@ static void rest(unsigned us) { struct timespec t = { us / 1000000, (long)(us % 
 
 /* ---- where the sound goes */
 #define RING 16384
+static volatile uint32_t skipped, gap;                           /* of every_3ms: late calls, and the longest time without one */
 typedef struct { volatile uint32_t played; uint32_t written; volatile int want; uint32_t last, rate; uint64_t start; int16_t *ring[2]; void *voice[2]; } Out;   /* the rings are kept for the next time */
 static Out outs[PLAYERS];
 #ifdef __WIIU__
 #include <coreinit/cache.h>
 #include <coreinit/memorymap.h>
+#include <coreinit/time.h>
 #include <malloc.h>
 #include <sndcore2/core.h>
 #include <sndcore2/device.h>
@@ -35,6 +37,12 @@ static Out outs[PLAYERS];
  * are all taken, watched and given back here. Each repeats its ring for ever, and what has been heard is erased,
  * so that if the program is late there is silence. */
 static void every_3ms(void) {
+    static OSTime last;
+    const OSTime t = OSGetSystemTime();
+    const uint32_t us = last ? (uint32_t)OSTicksToMicroseconds(t - last) : 0;
+    last = t;
+    if (us > 5000) skipped++;
+    if (us > gap) gap = us;
     for (Out *o = outs; o < outs + PLAYERS; o++) {
         if (o->want == 1) {
             int ok = 1;
@@ -123,13 +131,12 @@ static void out_done(Out *o, uint32_t from, uint32_t n) { (void)o; (void)from; (
 #endif
 
 /* how it goes: what the program hands over, and what becomes of it */
-volatile int sound_beep;                                         /* a note in place of its samples, to know whether the console is heard */
-static volatile uint32_t pieces, loud, loudest, late;
+static volatile uint32_t pieces, loud, loudest, late;             /* and how often the system did not call in time, and the longest wait */
 void sound_tell(void) {
     for (int k = 0; k < PLAYERS; k++) if (players[k].used == 2)
-        host_sayf("sound: %u pieces, %u of them not silent, the loudest sample %u of 32768; %u samples written, %u played, late %u times; state %d", (unsigned)pieces, (unsigned)loud, (unsigned)loudest,
-            (unsigned)outs[k].written, (unsigned)heard(&outs[k]), (unsigned)late, players[k].state);
-    pieces = loud = loudest = late = 0;
+        host_sayf("sound: %u pieces, %u of them not silent, the loudest sample %u of 32768; %u samples written, %u played, late %u times; the console %u times, the longest %u us; state %d", (unsigned)pieces, (unsigned)loud, (unsigned)loudest,
+            (unsigned)outs[k].written, (unsigned)heard(&outs[k]), (unsigned)late, (unsigned)skipped, (unsigned)gap, players[k].state);
+    pieces = loud = loudest = late = skipped = gap = 0;
 }
 static int clip(float v) { return v >= 1 ? 32767 : v <= -1 ? -32768 : (int)(v * 32767); }
 static int sample(const Player *p, uint32_t at) { return p->bits == 16 ? (int16_t)ldu16(at) : p->bits == 8 ? (ldu8(at) - 128) * 256 : clip(ldf32(at)); }
@@ -146,11 +153,10 @@ static void put(Player *p, Out *o, int real, uint32_t at, uint32_t size) {
             if (waited < 300) {                                  /* otherwise the console has stopped listening, as in the HOME menu */
                 uint32_t most = 0;
                 for (uint32_t k = 0; k < part; k++) {
-                    int l = sample(p, at + k * each), r = sample(p, at + k * each + (p->channels > 1 ? p->bits / 8 : 0));
+                    const int l = sample(p, at + k * each), r = sample(p, at + k * each + (p->channels > 1 ? p->bits / 8 : 0));
                     const uint32_t a = (uint32_t)abs(l), b = (uint32_t)abs(r);
                     if (a > most) most = a;
                     if (b > most) most = b;
-                    if (sound_beep) l = r = (o->written + k) * 880 / o->rate & 1 ? 6000 : -6000;
                     out_at(o, o->written + k, l, r);
                 }
                 pieces++; loud += most > 0;

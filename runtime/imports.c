@@ -1,26 +1,19 @@
 /* C library functions the guest imports, called with the guest's registers.
  * Only functions that read and write bytes, or numbers in registers: nothing here shares a struct. */
 #include "host.h"
+#include <malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-/* blocks are 16-byte aligned, as ARM64 code expects; the word before says where the real one starts */
+/* blocks are 16-byte aligned, as ARM64 code expects */
 uint32_t guest_block(uint32_t size, uint32_t align) {
-    if (align < 16) align = 16;
-    if (size > 0x7fffff00u - align) return 0;
-    uint8_t *p = malloc(size + align + 8);
-    if (!p) {
-        static int told;
-        if (told++ < 5) host_sayf("no memory left for %u bytes", (unsigned)size);
-        return 0;
-    }
-    uint32_t a = ((uint32_t)(uintptr_t)p + 8 + align - 1) & ~(align - 1);
-    PTR(uint32_t, a)[-1] = (uint32_t)(uintptr_t)p;
-    PTR(uint32_t, a)[-2] = size;
-    return a;
+    void *p = size > 0x7fffff00u ? 0 : memalign(align < 16 ? 16 : align, size ? size : 1);
+    static int told;
+    if (!p && told++ < 5) host_sayf("no memory left for %u bytes", (unsigned)size);
+    return p ? ADDR(p) : 0;
 }
-void guest_unblock(uint32_t a) { if (a) free(PTR(void, PTR(uint32_t, a)[-1])); }
+void guest_unblock(uint32_t a) { if (a) free(PTR(void, a)); }
 I(malloc) { RET(c->x[0] >> 32 ? 0 : guest_block(X(0), 16)); }
 I(calloc) {
     uint64_t n = c->x[0] * c->x[1];
@@ -31,7 +24,7 @@ I(calloc) {
 I(realloc) {
     uint32_t old = X(0), a = c->x[1] >> 32 ? 0 : guest_block(X(1), 16);
     if (a && old) {
-        uint32_t had = PTR(uint32_t, old)[-2];
+        uint32_t had = (uint32_t)malloc_usable_size(PTR(void, old));
         memcpy(PTR(void, a), PTR(void, old), had < X(1) ? had : X(1));
         guest_unblock(old);
     }

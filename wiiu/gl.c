@@ -274,6 +274,9 @@ I(packed_image) {
     if (enter()) image(bound[unit], X(3), X(4), kind, X(7));
     leave();
 }
+#ifndef IN_PLACE
+#define IN_PLACE (256u << 10)                                     /* from here on a texture is changed where it is */
+#endif
 I(piece) {
     SEE_PIECE;
     Tex *x = bound[unit];
@@ -282,14 +285,17 @@ I(piece) {
     if (left > x->t.surface.width || w > x->t.surface.width - left || top > x->t.surface.height || h > x->t.surface.height - top) return;
     if (x->c || PACKED(x->kind) || kind_of(X(6), X(7)) != x->kind) { ONCE(34, x->kind, X(6), X(7), "a piece that does not fit its texture (%d)", x->kind); return; }
     if (!enter() || !solid(x)) { leave(); return; }
-    if (busy(x->used)) {                                         /* what was already drawn needs the old picture: go on with a copy */
-        void *copy = memory(x->t.surface.alignment, x->t.surface.imageSize);
-        if (!copy) { leave(); return; }
-        memcpy(copy, x->t.surface.image, x->t.surface.imageSize);
-        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, copy, x->t.surface.imageSize);
-        bury(x->t.surface.image);
-        x->t.surface.image = copy; x->used = 0; x->changed = ++changes;
-        GX2InitTextureRegs(&x->t);
+    if (busy(x->used)) {                                         /* what was already drawn needs the old picture: a copy, or for a large one, which takes longer to copy and may not fit, wait for the GPU */
+        const uint32_t size = x->t.surface.imageSize;
+        void *copy = size <= IN_PLACE ? memalign(x->t.surface.alignment < 256 ? 256 : x->t.surface.alignment, size) : 0;
+        if (copy) {
+            memcpy(copy, x->t.surface.image, size);
+            GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, copy, size);
+            bury(x->t.surface.image);
+            x->t.surface.image = copy;
+            GX2InitTextureRegs(&x->t);
+        } else GX2DrawDone();
+        x->used = 0; x->changed = ++changes;
     }
     fill(x, left, top, w, h, PTR(uint8_t, from));
     leave();

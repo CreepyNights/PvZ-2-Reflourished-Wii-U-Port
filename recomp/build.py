@@ -109,7 +109,7 @@ def main():
     read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
     guest = read(f"{ROOT}/runtime/guest.h")
     heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h") + glob.glob(f"{ROOT}/wiiu/*.h")))
-    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c", f"{ROOT}/wiiu/keyboard.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
+    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c", f"{ROOT}/wiiu/heap.c", f"{ROOT}/wiiu/keyboard.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
     plan = []
     for u in map(unix, units):
         (name, kind), mine = os.path.splitext(os.path.basename(u)), u.startswith(src + "/")
@@ -167,7 +167,7 @@ def main():
         f.write("\n".join(os.path.basename(x[2]) for x in sorted(plan, key=lambda x: os.path.basename(x[2]).startswith(("part", "tables")))))
     scripts(d, obj)
     try:
-        sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "-Wl,--wrap=__malloc_lock,--wrap=__malloc_unlock", "@link.rsp",
+        sh(gcc, "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-specs=game.specs", "@link.rsp",
            f"-L{d}/wut/lib", f"-L{d}/portlibs/ppc/lib", f"-L{cafe}/lib", "-lcafeglsl", "-lz", "-lwut", "-lstdc++", "-lm", "-o", f"../{os.path.basename(out)}.elf", cwd=obj)
         sizes = sh(f"{d}/devkitPPC/bin/powerpc-eabi-size{EXE}", "-A", f"{out}.elf")
         code = int(re.search(r"^\.text\s+(\d+)", sizes, re.M)[1])

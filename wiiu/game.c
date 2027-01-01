@@ -2,6 +2,7 @@
  * written in pvz2.txt, and on the screen until the game draws there. */
 #include "game.h"
 #include "gl.h"
+#include "heap.h"
 #include "host.h"
 #include "keyboard.h"
 #include "sound.h"
@@ -10,17 +11,16 @@
 #include <coreinit/energysaver.h>
 #include <coreinit/exception.h>
 #include <coreinit/filesystem_fsa.h>
-#include <coreinit/interrupts.h>
+#include <coreinit/launch.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
-#include <coreinit/memexpheap.h>
 #include <malloc.h>
 #include <proc_ui/procui.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <unistd.h>
+#include <sysapp/launch.h>
 #include <vpad/input.h>
 #include <whb/proc.h>
 #include <whb/sdcard.h>
@@ -72,54 +72,20 @@ static void screen(void) {                                       /* only the mai
     if (gl_text(rows, (int)n)) drawn = all;
 }
 
-/* ---- the lock of malloc, instead of the library's. That one is taken first and stops the interrupts after: a thread that
- * loses its turn in between leaves the lock taken, and one of more priority that wants it then waits on the same processor
- * for ever, and the other two when they ask for memory. Here the interrupts stop first, whoever has it can not lose its
- * turn, and who waits lets the others go on. The linker puts these two in the place of the C library's (--wrap). */
-static uint32_t heap;                                            /* the thread that has it */
-static int heap_deep;
-static BOOL heap_before;                                         /* whether that thread had interrupts */
-static volatile OSTime heap_since;
-struct _reent;
-void __wrap___malloc_lock(struct _reent *r);
-void __wrap___malloc_unlock(struct _reent *r);
-void __wrap___malloc_lock(struct _reent *r) {
-    const uint32_t me = (uint32_t)(uintptr_t)OSGetCurrentThread();
-    (void)r;
-    for (unsigned n = 1;; n++) {
-        const BOOL before = OSDisableInterrupts();
-        if (__atomic_load_n(&heap, __ATOMIC_RELAXED) == me) { heap_deep++; return; }   /* they were stopped already */
-        if (guest_cas32(&heap, 0, me)) {
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            heap_before = before; heap_deep = 1; heap_since = OSGetSystemTime();
-            return;
-        }
-        OSRestoreInterrupts(before);
-        if (n % 256 == 0 && before) OSSleepTicks(OSMicrosecondsToTicks(50));
-    }
-}
-void __wrap___malloc_unlock(struct _reent *r) {
-    (void)r;
-    if (--heap_deep) return;
-    const BOOL before = heap_before;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    __atomic_store_n(&heap, 0, __ATOMIC_SEQ_CST);
-    OSRestoreInterrupts(before);
-}
 static int heap_stuck(void) {                                    /* for how many seconds, and it tells by whom */
-    const OSThread *t = (const OSThread *)(uintptr_t)__atomic_load_n(&heap, __ATOMIC_RELAXED);
-    const int s = t ? (int)OSTicksToSeconds(OSGetSystemTime() - heap_since) : 0;
-    if (s < 2 || s > 1 << 20) return 0;
-    if (s > 4 && s % 30) return s;
-    say("somebody has been asking for memory for %d seconds:", s);
+    unsigned s;
+    const OSThread *t = heap_holder(&s);
+    if (!t || s < 2) return 0;
+    if (s > 4 && s % 30) return (int)s;
+    say("somebody has been asking for memory for %u seconds:", s);
     guest_asked(threads_block((uint32_t)(uintptr_t)t->stackEnd + 64), 6);
-    return s;
+    return (int)s;
 }
 
 static void missing(const char *name) { say("not provided: %s", name); }
 static void state_of_things(void) {
     struct mallinfo a = mallinfo();
-    say("%u MiB in use of %u taken, %u frames, %u MiB read from files in %u times and %u ms, %u C++ exceptions", (unsigned)a.uordblks >> 20, (unsigned)a.arena >> 20, game_frames(),
+    say("%u MiB in use of %u, %u frames, %u MiB read from files in %u times and %u ms, %u C++ exceptions", (unsigned)a.uordblks >> 20, (unsigned)a.arena >> 20, game_frames(),
         (unsigned)(host_read >> 20), (unsigned)host_reads, (unsigned)(host_read_time / 1000000), (unsigned)host_thrown);
 }
 
@@ -128,11 +94,21 @@ static struct { const char *what; int asking; unsigned core; uint32_t pc, lr, sp
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
 static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
+/* The menu of HOME may not come any more, if what broke is needed for it: the button is looked at here too */
+static void wait_home(void) {
+    for (int k = 0, pressed = 0;; k++) {
+        VPADStatus s;
+        VPADReadError e;
+        if (!pressed && VPADRead(VPAD_CHAN_0, &s, 1, &e) > 0 && e == VPAD_READ_SUCCESS && s.hold & VPAD_BUTTON_HOME) { pressed = k + 1; say("HOME"); SYSLaunchMenu(); }
+        if (pressed && k - pressed == 250) { say("the console starts again"); OSForceFullRelaunch(); }   /* 5 seconds, and the game is still here */
+        OSSleepTicks(OSMillisecondsToTicks(20));
+    }
+}
 static void halted(void) {
     gl_crashed();
     over = 1;
     say("the game has stopped: press HOME to leave");
-    for (;;) OSSleepTicks(OSMillisecondsToTicks(1000));
+    wait_home();
 }
 static void crash_line(void) {
     char in[120] = "", from[120] = "";                           /* of the console's libraries; what is the game's comes after */
@@ -170,15 +146,17 @@ static int report(int n, void *p) {                              /* it is made a
     for (const uint32_t *r = crash.r; r < crash.r + 32; r += 8) say("  r%d: %08x %08x %08x %08x %08x %08x %08x %08x", (int)(r - crash.r), (unsigned)r[0], (unsigned)r[1], (unsigned)r[2], (unsigned)r[3], (unsigned)r[4], (unsigned)r[5], (unsigned)r[6], (unsigned)r[7]);
     guest_asked(threads_block(crash.sp), 15);
     state_of_things();
+    heap_tell(say);
     crash_line();                                                /* again: the screen only has the last lines */
     say("the game has stopped: press HOME to leave");
+    wait_home();
     return 0;
 }
 static BOOL crashed(const char *what, OSContext *o) {
     if (!crash.what) {
         gl_crashed();
         over = 1;
-        if (heap == (uint32_t)(uintptr_t)OSGetCurrentThread()) { heap_deep = 0; __atomic_store_n(&heap, 0, __ATOMIC_SEQ_CST); crash.asking = 1; }   /* the others need it */
+        crash.asking = heap_let_go();                            /* the others need it */
         crash.what = what; crash.core = OSGetCoreId(); crash.pc = o->srr0; crash.lr = o->lr; crash.sp = o->gpr[1]; crash.at = o->dar; memcpy(crash.r, o->gpr, sizeof crash.r);
         OSResumeThread(&reporter);
     }
@@ -212,16 +190,12 @@ static int telling(int n, void *p) {
         OSSleepTicks(OSSecondsToTicks(1));
         if (over) return 0;
         if (heap_stuck()) { if (k % 30 == 0) threads_report(say); continue; }
-        if (k > 285 && k < 345) {                                /* three times everything stopped at this time, whatever was being played */
-            char s[400] = "";
-            threads_brief(s, sizeof s);
-            say("second %u, frame %u:%s", (unsigned)k, game_frames(), s);
-        }
         const uint32_t now = looks;
         still = now == was ? still + 1 : 0; was = now;
         if (still == 4 || still == 20) { say("the main thread has done nothing for %u seconds", (unsigned)still); threads_report(say); }
         if (k % 30) continue;
         state_of_things();
+        heap_tell(say);
         gl_tell();
         sound_tell();
         guest_noted(now - since, 16);
@@ -290,7 +264,6 @@ static void input(void) {
 
     const uint32_t pressed = s.hold & ~before;
     before = s.hold;
-    sound_beep = (s.hold & VPAD_BUTTON_L) != 0;
     if (keyboard) {
         unsigned held = ours && down ? KEYS_TOUCH : 0;
         for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;
@@ -310,7 +283,7 @@ int main(void) {
     FILE *f = card && files > 0 ? fopen(path, "w") : 0;
     if (f) writes = !fclose(f);
     say("PvZ2 Reflourished on the Wii U: the start");
-    say("%u MiB of memory", (unsigned)MEMGetSizeForMBlockExpHeap((char *)sbrk(0) - mallinfo().arena) >> 20);
+    say("%u MiB of memory", (unsigned)mallinfo().arena >> 20);
     if (!writes) say("the SD card cannot be written");
     host_say = line;
     host_halt = halted;
@@ -334,7 +307,7 @@ int main(void) {
     static const int after[10] = { 4, 8, 15, 25, 40, 60, 90, 120, 180, 300 };   /* seconds; loading the first time is always long */
     while (WHBProcIsRunning()) {
         threads_look(); looks++;
-        input();
+        if (!over) input();
         screen();
         unsigned f = game_frames();
         int ms = (int)OSTicksToMilliseconds(OSGetTime() - since);

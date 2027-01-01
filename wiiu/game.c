@@ -107,6 +107,8 @@ static void wait_home(void) {
 static void halted(void) {
     gl_crashed();
     over = 1;
+    state_of_things();
+    heap_tell(say);
     say("the game has stopped: press HOME to leave");
     wait_home();
 }
@@ -183,12 +185,39 @@ static uint32_t back(void *p) { (void)p; gl_back(); drawn = ~0u; return 0; }
 static OSThread teller;
 static uint8_t teller_stack[64 << 10] __attribute__((aligned(16)));
 static volatile uint32_t looks;
+static volatile int listen;                                      /* somebody pressed L: what was heard goes to pvz2.wav */
+static void write_sound(void) {
+    static uint8_t head[64] __attribute__((aligned(64)));
+    const int16_t *from;
+    uint32_t at, n;
+    char name[sizeof path];
+    FSAFileHandle f;
+    if (!sound_keep(&from, &at, &n)) { say("there is no sound to write yet"); return; }
+    snprintf(name, sizeof name, "%s", strchr(path, '/'));
+    strcpy(name + strlen(name) - 4, ".wav");                      /* beside pvz2.txt */
+    const uint32_t size = 2 * n, words[11] = { 0x52494646, __builtin_bswap32(size + 36), 0x57415645, 0x666d7420, 0x10000000, 0x01000200, 0x80bb0000, 0x00ee0200, 0x04001000, 0x64617461, __builtin_bswap32(size) };
+    memcpy(head, words, sizeof words);
+    int ok = writes && FSAOpenFileEx(files, name, "w", 0x666, FS_OPEN_FLAG_NONE, 0, &f) >= 0;
+    if (ok) {
+        static int16_t piece[16384] __attribute__((aligned(64)));
+        ok = FSAWriteFile(files, head, 1, sizeof words, f, 0) >= 0;
+        for (uint32_t k = 0; ok && k < n;) {
+            uint32_t part = 0;
+            while (part < 16384 && k < n) { piece[part++] = from[(at + k++) % n]; }
+            ok = FSAWriteFile(files, piece, 2, part, f, 0) >= 0;
+        }
+        FSACloseFile(files, f);
+    }
+    sound_kept();
+    say("the last ten seconds of sound %s", ok ? "are in pvz2.wav" : "could not be written");
+}
 static int telling(int n, void *p) {
     (void)n; (void)p;
     warm();
     for (uint32_t since = 0, k = 1, still = 0, was = 0;; k++) {
         OSSleepTicks(OSSecondsToTicks(1));
         if (over) return 0;
+        if (listen) { listen = 0; write_sound(); }
         if (heap_stuck()) { if (k % 30 == 0) threads_report(say); continue; }
         const uint32_t now = looks;
         still = now == was ? still + 1 : 0; was = now;
@@ -264,6 +293,7 @@ static void input(void) {
 
     const uint32_t pressed = s.hold & ~before;
     before = s.hold;
+    if (pressed & VPAD_BUTTON_L) listen = 1;
     if (keyboard) {
         unsigned held = ours && down ? KEYS_TOUCH : 0;
         for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;

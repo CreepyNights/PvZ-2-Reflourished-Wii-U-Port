@@ -138,6 +138,14 @@ void sound_tell(void) {
             (unsigned)outs[k].written, (unsigned)heard(&outs[k]), (unsigned)late, (unsigned)skipped, (unsigned)gap, players[k].state);
     pieces = loud = loudest = late = skipped = gap = 0;
 }
+/* the last ten seconds, to listen to them somewhere else */
+#define KEPT (48000u * 2 * 10)
+static int16_t *kept;
+static uint32_t kept_at;
+static volatile int keeping;
+int sound_keep(const int16_t **from, uint32_t *at, uint32_t *n) { if (!kept) return 0; keeping = 1; *from = kept; *at = kept_at; *n = KEPT; return 1; }
+void sound_kept(void) { keeping = 0; }
+static void keep(int v) { stu16(ADDR(kept + kept_at), (uint16_t)v); if (++kept_at == KEPT) kept_at = 0; }
 static int clip(float v) { return v >= 1 ? 32767 : v <= -1 ? -32768 : (int)(v * 32767); }
 static int sample(const Player *p, uint32_t at) { return p->bits == 16 ? (int16_t)ldu16(at) : p->bits == 8 ? (ldu8(at) - 128) * 256 : clip(ldf32(at)); }
 /* A buffer, when its time comes: it returns once it has been handed over. If nothing plays, the clock still runs. */
@@ -158,6 +166,7 @@ static void put(Player *p, Out *o, int real, uint32_t at, uint32_t size) {
                     if (a > most) most = a;
                     if (b > most) most = b;
                     out_at(o, o->written + k, l, r);
+                    if (kept && !keeping) { keep(l); keep(r); }
                 }
                 pieces++; loud += most > 0;
                 if (most > loudest) loudest = most;
@@ -194,6 +203,7 @@ static void playing(Ctx *c) {
     memset(o, 0, offsetof(Out, ring));
     o->rate = p->rate;
     int real = out_open(o);
+    if (!kept) kept = calloc(KEPT, sizeof *kept);
     host_sayf("sound: %u Hz, %u channels, %u bits%s", (unsigned)p->rate, (unsigned)p->channels, (unsigned)p->bits, real ? "" : ", not heard");
     while (!p->stop) {
         lock();

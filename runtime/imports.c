@@ -6,11 +6,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* blocks are 16-byte aligned, as ARM64 code expects */
+/* Blocks are 16-byte aligned, as ARM64 code expects, and have some room after them: Android's sizes go in steps, and the
+ * game is known to write past the end of some. They begin empty, as on a recent Android, which hides what is read before
+ * it is written; large ones are left as they are, for it takes long. */
 uint32_t guest_block(uint32_t size, uint32_t align) {
-    void *p = size > 0x7fffff00u ? 0 : memalign(align < 16 ? 16 : align, size ? size : 1);
-    static int told;
+    void *p = size > 0x7fffff00u ? 0 : memalign(align < 16 ? 16 : align, size + 16);
+    static int told, large;
+    if (size >= 8u << 20 && large++ < 40) {
+        host_sayf("the game asks for %u KiB at once", (unsigned)size >> 10);
+#ifdef __WIIU__
+        guest_where(0, ADDR(__builtin_frame_address(0)), 8);
+#endif
+    }
     if (!p && told++ < 5) host_sayf("no memory left for %u bytes", (unsigned)size);
+    if (p && size <= 1u << 20) memset(p, 0, size + 16);
     return p ? ADDR(p) : 0;
 }
 void guest_unblock(uint32_t a) { if (a) free(PTR(void, a)); }

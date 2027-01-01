@@ -6,8 +6,8 @@ consola el juego de **tu propio APK**. No contiene ni descarga archivos del jueg
 **Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
 su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. El mapa de mundos se ve
 bien. Hay sonido,
-aunque se cuelan pitidos al cargar. Lo que queda: bloqueos por la memoria (el juego usa ahora un gestor propio, `wiiu/heap.c`,
-que falta ver en la consola), los pitidos y la velocidad.
+aunque se cuelan pitidos al cargar. Lo que queda: al entrar a un mundo el juego a veces pide
+160 MiB de golpe, que no hay; los pitidos (el botón L guarda los últimos diez segundos en `pvz2.wav`), y la velocidad.
 
 ## Por qué hace falta
 

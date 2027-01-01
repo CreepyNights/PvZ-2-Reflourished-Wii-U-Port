@@ -134,7 +134,7 @@ static void changed(JNIEnv *e, jobject o, jint w, jint h) {
     note("surface changed", w * 10000 + h); note("screen", v[0] * 10000 + v[1]); note("view", E CallIntMethod(e, o, E GetMethodID(e, E FindClass(e, "android/view/View"), "getWidth", "()I")));
     note("damage", damage(4));
 }
-static int pumps, draws, heard;
+static int pumps, draws, heard, asks;
 static void pump(JNIEnv *e, jobject o) { if (!pumps++) note("first pump", 0); }
 static void draw(JNIEnv *e, jobject o) {
     scene();
@@ -148,10 +148,20 @@ static void draw(JNIEnv *e, jobject o) {
         c = E FindClass(e, U);
         E CallStaticVoidMethod(e, c, E GetStaticMethodID(e, c, "registerReceiver", "(Ljava/lang/String;Lcom/ea/nimble/BroadcastReceiver;)V"), STR("news"), r);
         E CallStaticVoidMethod(e, c, E GetStaticMethodID(e, c, "sendBroadcastSerializable", "(Ljava/lang/String;Ljava/util/Map;)V"), STR("news"), (jobject)0);
+        CALL(Boolean, app, "Device_ShowKeyboard", "()Z"); CALL(Boolean, app, "Device_HideKeyboard", "()Z");   /* the real one does this too */
     }
+    const int shown = CALL(Boolean, app, "Device_IsKeyboardShowing", "()Z");
+    if (shown != asks) note("keyboard", asks = shown);
     while (CALL(Boolean, app, "UI_ProcessEvents", "(Ljava/nio/ByteBuffer;)Z", buffer)) {
         int *w = (int *)room, *p = w + 4;
-        for (int k = 0; k < w[0]; k++) if (p[0]) { __android_log_print(4, "game", "key %d %d", p[1], p[2]); p += 8; } else { __android_log_print(4, "game", "touch %d: phase %d at %d,%d from %d,%d", p[1], p[9], p[2], p[3], p[4], p[5]); p += 12; }
+        for (int k = 0; k < w[0]; k++) switch (p[0]) {
+        case 0: __android_log_print(4, "game", "touch %d: phase %d at %d,%d from %d,%d", p[1], p[9], p[2], p[3], p[4], p[5]);
+            if (p[9] == 3 && p[2] < 640) CALL(Boolean, app, "Device_ShowKeyboard", "()Z");   /* the left half is where it takes letters */
+            p += 12; break;
+        case 1: __android_log_print(4, "game", "key %d %d", p[1], p[2]); p += 8; break;
+        case 6: __android_log_print(4, "game", "letters %d %.*s", p[1], p[2], (const char *)(p + 3)); p += 3 + (p[2] + 3) / 4; break;
+        default: note("unknown record", p[0]); k = w[0];
+        }
     }
 }
 static void http_error(JNIEnv *e, jobject o, jlong native) { heard = 1; note("request failed", native == 0x1234567887654321l); }

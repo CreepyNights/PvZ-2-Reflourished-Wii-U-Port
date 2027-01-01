@@ -3,6 +3,7 @@
 #include "game.h"
 #include "gl.h"
 #include "host.h"
+#include "keyboard.h"
 #include "sound.h"
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
@@ -128,6 +129,23 @@ static int picture(Ctx *c) { (void)c; gl_here(); return 1; }     /* without a GP
 static uint32_t away(void *p) { (void)p; gl_away(); return 0; }
 static uint32_t back(void *p) { (void)p; gl_back(); drawn = ~0u; return 0; }
 
+/* ---- how it goes: the main thread looks at what the others are at, and one that bothers nobody tells it */
+static OSThread teller;
+static uint8_t teller_stack[64 << 10] __attribute__((aligned(16)));
+static volatile uint32_t looks;
+static int telling(int n, void *p) {
+    (void)n; (void)p;
+    for (uint32_t since = 0;;) {
+        OSSleepTicks(OSSecondsToTicks(30));
+        if (over) return 0;
+        const uint32_t now = looks;
+        state_of_things();
+        gl_tell();
+        guest_noted(now - since, 16);
+        since = now;
+    }
+}
+
 static volatile int state;                                       /* 1 started, 2 could not */
 static int starting(int n, void *p) {
     static const GameHost host = { .width = 1280, .height = 720, .picture = picture, .show = gl_show, .core = GL_CORE };
@@ -141,22 +159,60 @@ static int starting(int n, void *p) {
     return 0;
 }
 
+/* ---- the GamePad. What begins on the keyboard, when there is one, is not for the game */
+_Static_assert(KEYS_ROWS == GL_BANDS && KEYS_ROW == GL_BAND && KEYS_W == GL_LINE, "the keyboard is drawn in bands");
+enum { BACK = 4, ENTER = 66, BACKSPACE = 67 };                   /* Android's keys */
+static int keyboard, asked;                                      /* it is on the screen; how many times in a row the game wanted it there */
+static void press(unsigned key) { game_key(key, 1); game_key(key, 0); }
+static void keyboard_off(const char *why) {
+    say("the keyboard is closed: %s", why);
+    keyboard = asked = 0;
+    gl_over(0, 0);
+}
+static void typing(unsigned held, int x, int y) {
+    const char *s = keys_input((uint32_t)OSTicksToMilliseconds(OSGetTime()), held, x, y);
+    if (s && *s == '\b') press(BACKSPACE);
+    else if (s && *s != '\n') game_text(s);
+    else if (s) { game_keyboard_closed(); press(ENTER); keyboard_off("it is done"); return; }
+    gl_over(keys_pixels[0], keys_changed());
+}
 static void input(void) {
-    static int down, x, y;
+    static const struct { uint32_t button; unsigned key; } buttons[] = {
+        { VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT, KEYS_LEFT }, { VPAD_BUTTON_RIGHT | VPAD_STICK_L_EMULATION_RIGHT, KEYS_RIGHT }, { VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP, KEYS_UP },
+        { VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN, KEYS_DOWN }, { VPAD_BUTTON_A, KEYS_PRESS }, { VPAD_BUTTON_B, KEYS_ERASE }, { VPAD_BUTTON_Y, KEYS_SPACE }, { VPAD_BUTTON_X, KEYS_SHIFT }, { VPAD_BUTTON_PLUS, KEYS_DONE },
+    };
+    static int down, x, y, ours, touches, back;                  /* ours: the touch began on the keyboard */
+    static uint32_t before;
     VPADStatus s;
     VPADReadError e;
     if (VPADRead(VPAD_CHAN_0, &s, 1, &e) <= 0 || e != VPAD_READ_SUCCESS) return;
     VPADTouchData t;
     VPADGetTPCalibratedPoint(VPAD_CHAN_0, &t, &s.tpNormal);      /* to 1280 x 720 */
-    int now = t.touched && !(t.validity & 3);
-    if (now) {
-        int phase = down ? 1 : 0;
-        if (!down || t.x != x || t.y != y) game_touch(1, phase, t.x, t.y);
-        x = t.x; y = t.y;
-    } else if (down && !t.touched) game_touch(1, 3, x, y);
+    const int now = t.touched && !(t.validity & 3), begins = now && !down, was_x = x, was_y = y;
+    if (now) { x = t.x; y = t.y; }
+
+    asked = game_keyboard() ? asked + 1 : 0;
+    if (keyboard && !asked) keyboard_off("the game does not need it");
+    if (!keyboard && asked >= 3) { keys_open(); keyboard = 1; }   /* when it starts, the game asks for it and changes its mind at once */
+    if (begins) {
+        if (!touches++) say("the first touch: %d, %d", x, y);
+        ours = keyboard && y >= KEYS_TOP;
+        if (keyboard && !ours) { game_keyboard_closed(); keyboard_off("a touch outside it"); }   /* as in Android; if it was on the letters, the game asks again */
+    }
+    if (!ours) {
+        if (begins || (now && (x != was_x || y != was_y))) game_touch(1, !begins, x, y);
+        if (down && !t.touched) game_touch(1, 3, x, y);
+    }
     down = t.touched ? down || now : 0;
-    if (s.trigger & VPAD_BUTTON_B) game_key(4, 1);               /* Android's "back" */
-    if (s.release & VPAD_BUTTON_B) game_key(4, 0);
+
+    const uint32_t pressed = s.hold & ~before;
+    before = s.hold;
+    if (keyboard) {
+        unsigned held = ours && down ? KEYS_TOUCH : 0;
+        for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;
+        typing(held, x, y);
+    } else if (pressed & VPAD_BUTTON_B) { game_key(BACK, 1); back = 1; }
+    if (back && !(s.hold & VPAD_BUTTON_B)) { game_key(BACK, 0); back = 0; }
 }
 
 int main(void) {
@@ -183,10 +239,12 @@ int main(void) {
     void *stack = memalign(16, size);
     int ok = stack && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, screens ? (char *)&th : NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
     if (ok) OSResumeThread(&th);
+    if (ok && OSCreateThread(&teller, (OSThreadEntryPointFn)telling, 0, NULL, teller_stack + sizeof teller_stack, sizeof teller_stack, 24, OS_THREAD_ATTRIB_AFFINITY_ANY)) OSResumeThread(&teller);
     OSTime since = OSGetTime();
     unsigned before = 0, next = 0;
     int told = 0;
     while (WHBProcIsRunning()) {
+        threads_look(); looks++;
         input();
         screen();
         unsigned f = game_frames();
@@ -205,6 +263,7 @@ int main(void) {
     game_stop();
     for (int k = 0; k < 100 && state == 1 && !game_stopped(); k++) OSSleepTicks(OSMillisecondsToTicks(20));
     sound_end();
+    OSLockMutex(&m); writes = 0; OSUnlockMutex(&m);              /* other threads may still have something to say */
     if (card) WHBUnmountSdCard();
     WHBProcShutdown();
     return 0;

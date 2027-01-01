@@ -14,7 +14,7 @@ LIBS    := -lz -lwut -lm
 RUNTIME := guest.o imports.o libc_text.o libc_file.o libc_sys.o libz.o threads.o
 BENCH   := $(addprefix $(O)/,main.o kernels.o kernels_a64.o $(RUNTIME))
 LIBC    := $(addprefix $(O)/,libc.o libc_a64.o $(RUNTIME))
-GAME    := $(addprefix $(O)/,game_main.o game_a64.o jni.o game.o gl.o shader_text.o texels.o sound.o throw.o $(RUNTIME))
+GAME    := $(addprefix $(O)/,game_main.o keyboard.o game_a64.o jni.o game.o gl.o shader_text.o texels.o sound.o throw.o $(RUNTIME))
 LD      := $(CC)
 VPATH   := .:../runtime:../bench:../build:../build/libc:../build/game
 
@@ -35,7 +35,8 @@ $(O)/libc.o: ../build/libc/expected.txt
 ../build/a64game.elf: LIBS = -lcafeglsl -lz -lwut -lstdc++ -lm
 ../build/a64game.elf: $(GAME)
 $(O)/gl.o: gl.h font.h ../runtime/gl_common.h ../runtime/shader_text.h ../runtime/texels.h
-$(O)/game_main.o: game.c gl.h ../runtime/game.h ../runtime/jni.h
+$(O)/keyboard.o: keyboard.h font.h
+$(O)/game_main.o: game.c gl.h keyboard.h ../runtime/game.h ../runtime/jni.h
 	$(CC) $(CFLAGS) -c $< -o $@
 $(O)/game.o: ../runtime/game.c ../runtime/game.h ../runtime/jni.h
 	$(CC) $(CFLAGS) -c $< -o $@

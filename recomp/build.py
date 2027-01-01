@@ -109,7 +109,7 @@ def main():
     read = lambda f: open(f, "rb").read().replace(b"\r\n", b"\n")
     guest = read(f"{ROOT}/runtime/guest.h")
     heads = b"".join(read(h) for h in sorted(glob.glob(f"{ROOT}/runtime/*.h") + glob.glob(f"{ROOT}/wiiu/*.h")))
-    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
+    units = sorted(glob.glob(f"{glob.escape(src)}/part*.c*")) + [f"{src}/tables.c", a.main, f"{ROOT}/wiiu/gl.c", f"{ROOT}/wiiu/keyboard.c"] + [f"{ROOT}/runtime/{n}" for n in RUNTIME]
     plan = []
     for u in map(unix, units):
         (name, kind), mine = os.path.splitext(os.path.basename(u)), u.startswith(src + "/")

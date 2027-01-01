@@ -18,4 +18,7 @@ void game_stop(void);                                            /* asks the dra
 int game_stopped(void);
 void game_touch(unsigned finger, int phase, int x, int y);       /* finger from 1; phase 0 down, 1 move, 3 up; pixels */
 void game_key(unsigned android_key, int down);
+void game_text(const char *utf8);                                /* letters typed, up to 15 bytes; to delete one, key 67 */
+int game_keyboard(void);                                         /* the game wants a keyboard on the screen */
+void game_keyboard_closed(void);                                 /* the user is done with it: the game takes what was typed */
 #endif

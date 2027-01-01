@@ -71,7 +71,8 @@ static void leave(void) { if (!stranger()) inside = 0; }
 
 /* ---- memory of the GPU */
 static struct { void *p; uint32_t when; } *dead;                 /* to be freed when no frame in progress uses it */
-static uint32_t dead_n, dead_room, waits;
+static uint32_t dead_n, dead_room;
+static struct Counts { uint32_t frames, draws, vertices, textures, pixels, converting, waiting, waits; } all;   /* since the start; thousands of pixels, and ticks */
 static void bury(void *p) {
     if (!p) return;
     if (dead_n == dead_room) {
@@ -101,7 +102,7 @@ static uint8_t *room(uint32_t size) {
     if (ring_at + size > RING) {
         GX2DrawDone();
         GX2Invalidate(GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER, ring[now & 1], RING);
-        ring_at = 0; waits++;
+        ring_at = 0; all.waits++;
     }
     uint8_t *p = ring[now & 1] + ring_at;
     ring_at += APART(size);
@@ -154,7 +155,6 @@ typedef struct {
 } Tex;
 static Tex *bound[16], *blank;                                   /* blank: for what is sampled without having been filled */
 static uint32_t unit, changes, unpack = 4;
-static uint32_t converted, converting;                           /* thousands of pixels, and time, since the last message */
 typedef struct { uint32_t texture; } Frame;
 static Frame *frame;                                             /* what the game draws on; 0: the screen */
 enum { WHERE = 1, BLEND = 2, DEPTH = 4, SIDES = 8, MASK = 16, LINE = 32, SHADERS = 64, ALL = 127 };
@@ -225,7 +225,7 @@ static void fill(Tex *x, uint32_t left, uint32_t top, uint32_t w, uint32_t h, co
     const uint32_t lines = tiles.pitch * 8 * k->to, unit4 = PACKED(x->kind) ? 4 : 1, one = top / unit4 / 8, end = ((top + h + unit4 - 1) / unit4 + 7) / 8;   /* rows of tiles */
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, (uint8_t *)s->image + one * lines, (end - one) * lines);   /* a small piece of a large texture is only that */
     x->filled = 1;
-    converted += w * h / 1000; converting += (uint32_t)(OSGetTime() - t);
+    all.pixels += w * h / 1000; all.converting += (uint32_t)(OSGetTime() - t);
 }
 static void image(Tex *x, uint32_t w, uint32_t h, int kind, uint32_t pixels) {
     if (!x || kind == UNKNOWN || !w || !h || w > 8192 || h > 8192 || !reserve(x, w, h, kind)) return;
@@ -793,7 +793,7 @@ I(draw) { SEE_DRAW if (enter()) draw(X(0), X(1), X(2)); leave(); }
 
 /* ---- rectangles of this program's own, which cover everything they may */
 typedef struct { Pair *pair; GX2FetchShader fetch; } Own;
-static Own wipe, sheet;                                          /* one color; the text */
+static Own wipe, sheet, photo;                                   /* one color; the text; a picture as it is */
 static int own(Own *o, const char *vertex, const char *pixel) {  /* its only array has four numbers per corner */
     if (!(o->pair = compile(vertex, pixel))) return 0;
     const GX2AttribStream s = { o->pair->v.attribVars[0].location, 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, MAP(X, Y, Z, W), GX2_ENDIAN_SWAP_8_IN_32 };
@@ -820,6 +820,19 @@ static void cover(const Own *o, const GX2ColorBuffer *b, uint32_t colors, int de
     GX2SetAttribBuffer(0, 16 * sizeof *corners, 16, to);
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
     dirty |= ALL; given = 0;
+}
+static void paste(const Own *o, Tex *x, const float corners[16]) {   /* a texture over the screen's picture, when the game has finished it */
+    const uint32_t to = o->pair->p.samplerVars[0].location;
+    if (!x->t.surface.image) return;
+    if (x->again) sampler(x);
+    finished_with(target_texture);
+    target = 0; target_texture = 0;                              /* the game's is put back when it draws again */
+    given_textures[to & 15] = 0;
+    GX2SetColorBuffer(&screen, GX2_RENDER_TARGET_0);
+    GX2SetScissor(0, 0, WIDTH, HEIGHT);
+    GX2SetPixelTexture(&x->t, to); GX2SetPixelSampler(&x->s, to);
+    x->used = now;
+    cover(o, &screen, 15, 0, corners);
 }
 I(clear) {                                                       /* as a rectangle it respects the scissor and the masks */
     if (enter() && where()) {
@@ -866,7 +879,7 @@ static void *tv, *pad, *commands;
 static uint32_t tv_size, pad_size;
 static GX2TVRenderMode tv_mode;
 static GX2DrcRenderMode pad_mode;
-static OSTime before, spent;                                     /* the time of the previous frame's commands; what was spent waiting */
+static OSTime before, longest, told_at;                          /* the time of the previous frame's commands; of gl_tell: the longest frame since the last one */
 static volatile int begun, have, shown, crashed;                 /* GX2; the memory below; a picture of the game; the game is over */
 static void nap(void) { OSSleepTicks(OSMillisecondsToTicks(2)); }
 
@@ -929,7 +942,9 @@ int gl_start(void) {
     host_sayf("gl: television mode %d, %u and %u KiB for the screens", (int)mode, (unsigned)tv_size >> 10, (unsigned)pad_size >> 10);
     return 1;
 }
-static Tex text;
+static Tex text, band[GL_BANDS];
+static const uint32_t *volatile over;                            /* the picture in bands; the main thread's */
+static volatile uint8_t over_new[GL_BANDS];
 static uint8_t *paper;                                           /* its pixels */
 int gl_ready(void) {
     enter();
@@ -939,15 +954,19 @@ int gl_ready(void) {
     int ok = paper && (blank = texture_defaults(calloc(1, sizeof *blank))) && reserve(blank, 1, 1, RGBA8)
         && own(&wipe, "attribute vec4 p; void main() { gl_Position = p; }", "precision highp float; uniform vec4 c; void main() { gl_FragColor = c; }")
         && own(&sheet, "attribute vec4 p; varying vec2 t; void main() { gl_Position = vec4(p.xy, 0.0, 1.0); t = p.zw; }",
-               "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = mix(vec4(0.05, 0.12, 0.08, 1.0), vec4(0.9), texture2D(s, t).r); }");
+               "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = mix(vec4(0.05, 0.12, 0.08, 1.0), vec4(0.9), texture2D(s, t).r); }")
+        && own(&photo, "attribute vec4 p; varying vec2 t; void main() { gl_Position = vec4(p.xy, 0.0, 1.0); t = p.zw; }",
+               "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = texture2D(s, t); }");
     if (ok) fill(blank, 0, 0, 1, 1, (const uint8_t[]){ 0, 0, 0, 255 });
     texture_defaults(&text);
+    for (int k = 0; k < GL_BANDS; k++) { texture_defaults(&band[k]); band[k].across = band[k].down = 0x812f; band[k].small = band[k].large = 0x2600; }   /* point by point */
     on = ok && !gone;
     leave();
     return on;
 }
 void gl_here(void) {
     painter = OSGetCurrentThread();
+    told_at = OSGetTime();
     if (!astray()) host_say("gl: the drawing thread is in its place");
 }
 
@@ -973,32 +992,51 @@ static void present(void) {                                      /* the end of a
     const OSTime mine = GX2GetLastSubmittedTimeStamp();
     if (before && !GX2WaitTimeStamp(before)) ONCE(37, 0, 0, 0, "the GPU does not answer");
     before = mine;
-    spent += OSGetTime() - t;
+    all.waiting += (uint32_t)(OSGetTime() - t);
     dig(now);                                                    /* what was given up before this frame */
     now++;
     ring_at = 0;
     GX2Invalidate(GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER, ring[now & 1], RING);
 }
+static void overlay(void) {
+    const uint32_t *from = over;
+    for (int k = 0; from && k < GL_BANDS; k++) {
+        if (over_new[k]) { over_new[k] = 0; image(&band[k], GL_LINE, GL_BAND, RGBA8, ADDR(from + k * GL_LINE * GL_BAND)); }   /* drawn while it was read: it is new again */
+        const float foot = -1 + 2.0f * GL_BAND * (float)(GL_BANDS - 1 - k) / HEIGHT, top = foot + 2.0f * GL_BAND / HEIGHT, end = (float)WIDTH / GL_LINE;
+        paste(&photo, &band[k], (const float[16]){ -1, foot, 0, 1, 1, foot, end, 1, -1, top, 0, 0, 1, top, end, 0 });
+    }
+}
 void gl_show(void) {
-    if (enter()) { shown = 1; present(); leave(); return; }
+    if (enter()) { shown = 1; overlay(); present(); leave(); return; }
     leave();
     OSSleepTicks(OSMillisecondsToTicks(16));
 }
 void gl_frame(uint32_t n) {
-    static OSTime since;
-    static uint32_t last;
-    if (telling(n)) {
-        const OSTime t = OSGetTime();
-        if (since) host_sayf("gl: %u frames in %u ms, %u of them waiting for the screen; %u thousand pixels converted in %u ms; %u waits for room", (unsigned)(n - last), ms(t - since), ms(spent), (unsigned)converted, ms(converting), (unsigned)waits);
-        since = t; last = n; spent = 0; converted = converting = waits = 0;
-    }
+    static OSTime last;
+    const OSTime t = OSGetTime();
+    if (last && t - last > longest) longest = t - last;
+    last = t;
+    all.frames = n; all.draws += draws; all.vertices += vertices; all.textures += textures;
     frame_done(n);
+}
+void gl_tell(void) {
+    static struct Counts was;
+    const struct Counts is = all;
+    const OSTime t = OSGetTime();
+    const unsigned n = is.frames - was.frames;
+    if (n) host_sayf("gl: %u frames in %u ms, the longest %u; %u of them waiting for the screen; %u draws and %u vertices each; %u textures, %u thousand pixels converted in %u ms; %u waits for room", n, ms(t - told_at), ms(longest),
+        ms(is.waiting - was.waiting), (unsigned)(is.draws - was.draws) / n, (unsigned)(is.vertices - was.vertices) / n, (unsigned)(is.textures - was.textures), (unsigned)(is.pixels - was.pixels), ms(is.converting - was.converting), (unsigned)(is.waits - was.waits));
+    was = is; told_at = t; longest = 0;
 }
 
 /* ---- the main thread's side */
 static void hold(void) {                                         /* the game stops at its next call; if it broke in one, it is still there */
     wanted = 1;
     for (int k = 0; inside && !(crashed && k > 50); k++) nap();
+}
+void gl_over(const uint32_t *pixels, unsigned changed) {
+    for (int k = 0; k < GL_BANDS; k++) if (changed >> k & 1) over_new[k] = 1;
+    over = pixels;
 }
 int gl_text(const char (*rows)[GL_COLUMNS + 1], int n) {
     if (!on || !have || (shown && !crashed)) return 0;
@@ -1011,17 +1049,7 @@ int gl_text(const char (*rows)[GL_COLUMNS + 1], int n) {
     }
     image(&text, PAPER_W, PAPER_H, LIGHT, (uint32_t)(uintptr_t)paper);
     if (text.t.surface.image) {
-        static const float corners[16] = { -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0 };
-        const uint32_t to = sheet.pair->p.samplerVars[0].location;
-        if (text.again) sampler(&text);
-        finished_with(target_texture);
-        target = 0; target_texture = 0;                          /* the game's is put back when it draws again */
-        given_textures[to & 15] = 0;
-        GX2SetColorBuffer(&screen, GX2_RENDER_TARGET_0);
-        GX2SetScissor(0, 0, WIDTH, HEIGHT);
-        GX2SetPixelTexture(&text.t, to); GX2SetPixelSampler(&text.s, to);
-        text.used = now;
-        cover(&sheet, &screen, 15, 0, corners);
+        paste(&sheet, &text, (const float[16]){ -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0 });
         present();
     }
     if (!crashed) wanted = 0;

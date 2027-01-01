@@ -10,7 +10,8 @@ obb /sdcard/Android/obb/com.ea.game.pvz2_rfl/main.7.x.obb|started before {n}|sta
 textures 1 (drawing thread)|compiled 1 (drawing thread)|scene 4 (drawing thread)|sound 0 (drawing thread)|interfaces 1 (drawing thread)|OpenGL ES 2.0|surface changed 12800720 (drawing thread)|screen 12800720 (drawing thread)
 view 1280 (drawing thread)|damage 50 (drawing thread)|first pump 0 (drawing thread)|callback 1 (drawing thread)|  about nimble.notification.componentIndependentSetupFinished|  with 0 (drawing thread)
 nimble resume 0 (drawing thread)|first draw 2 (drawing thread)|request sent 0 (drawing thread)|request failed 1 (drawing thread)|callback 77 (drawing thread)|  about news|  with 0 (drawing thread)
-touch 1: phase 0 at 100,200 from 100,200|touch 1: phase 1 at 110,210 from 100,200|touch 1: phase 3 at 120,220 from 110,210|key 4 1|key 4 0"""
+touch 1: phase 0 at 100,200 from 100,200|touch 1: phase 1 at 110,210 from 100,200|touch 1: phase 3 at 120,220 from 110,210|keyboard 1 (drawing thread)|key 4 1|key 4 0
+letters 0 A|letters 0 ños|key 67 1|key 67 0|keyboard 0 (drawing thread)|key 66 1|key 66 0"""
 
 
 def main():

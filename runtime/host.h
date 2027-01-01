@@ -56,6 +56,8 @@ extern char guest_root[256];                                     /* the folder t
 extern void (*host_halt)(void);                                  /* what a thread does after a fatal error; NULL: abort */
 void guest_where(uint32_t pc, uint32_t sp, int most);            /* says which guest functions a PowerPC stack is in */
 void guest_asked(uint32_t block, int most);                      /* says what a thread asked of Android last */
+void guest_note(uint32_t pc, uint32_t block, uint32_t who);      /* where the time goes: one look at a thread */
+void guest_noted(uint32_t looks, int most);                      /* says where the threads were most since the last time */
 extern uint32_t threads_fixed, threads_fixed_to;                 /* the thread that runs this guest function is made for this core of the console */
 uint32_t threads_block(uint32_t sp);                             /* the block of the thread with this PowerPC stack */
 #define TLS_SIZE 512                                             /* that block: Android's part, ours from 128 on, and from 256 what it asked */
@@ -66,6 +68,7 @@ int host_path(char *out, uint32_t size, const char *guest);      /* 0: too long 
 void threads_init(uint32_t tls, uint32_t stack, uint32_t size);
 uint32_t thread_id(Ctx *c);
 void threads_report(void (*say)(const char *fmt, ...));
+void threads_look(void);                                         /* notes what those that could go on are at: for a thread that interrupts them */
 int guest_futex(Ctx *c);                                         /* 0: an operation that is not known */
 void host_lock(void);                                            /* for the tables of files, mappings and variables */
 void host_unlock(void);

@@ -186,14 +186,17 @@ A(get_scale) { j->ret = scale; }
 A(get_holder) { j->ret = ADDR(is.holder); }
 A(get_surface) { j->ret = ADDR(is.surface); }
 A(get_context) { j->ret = ADDR(is.activity); }
-static uint32_t keyboard;
-A(keyboard_show) { keyboard = 1; j->ret = 1; }
-A(keyboard_hide) { keyboard = 0; j->ret = 1; }
-A(keyboard_is) { j->ret = keyboard; }
+static uint32_t keyboard;                                        /* the game asks every frame whether it is still there */
+A(keyboard_show) { if (!GET(keyboard)) SAY("the game asks for the keyboard"); SET(keyboard, 1); j->ret = 1; }
+A(keyboard_hide) { SET(keyboard, 0); j->ret = 1; }
+A(keyboard_is) { j->ret = GET(keyboard); }
+int game_keyboard(void) { return (int)GET(keyboard); }
+void game_keyboard_closed(void) { SET(keyboard, 0); }
 A(log_error) { SAY("the game reports: %s", T(0)); }
 
-/* ---- touches and keys. The game empties a ByteBuffer of them each frame: how many, 12 bytes unused, the records. */
-typedef struct { int type; unsigned id; int phase, x, y, px, py; double time; } Event;
+/* ---- touches, keys and letters. The game empties a ByteBuffer of them each frame: how many, 12 bytes unused, the records. */
+enum { TOUCH = 0, KEY = 1, LETTERS = 6 };
+typedef struct { int type; unsigned id; int phase, x, y, px, py; double time; char text[16]; } Event;
 #define EVENTS 64
 static Event queue[EVENTS];
 static unsigned queued;
@@ -203,20 +206,25 @@ void game_touch(unsigned id, int phase, int x, int y) {
     java_lock();
     if (id < 16) {
         if (!phase) { last[id].x = x; last[id].y = y; }
-        for (unsigned k = queued; phase == 1 && k--;) if (queue[k].type == 0 && queue[k].id == id) {   /* moves not taken yet become one */
+        for (unsigned k = queued; phase == 1 && k--;) if (queue[k].type == TOUCH && queue[k].id == id) {   /* moves not taken yet become one */
             if (queue[k].phase != 1) break;
             queue[k].x = x; queue[k].y = y; last[id].x = x; last[id].y = y;
             java_unlock();
             return;
         }
-        if (queued < EVENTS) queue[queued++] = (Event){ 0, id, phase, x, y, last[id].x, last[id].y, seconds() };
+        if (queued < EVENTS) queue[queued++] = (Event){ TOUCH, id, phase, x, y, last[id].x, last[id].y, seconds(), "" };
         last[id].x = x; last[id].y = y;
     }
     java_unlock();
 }
 void game_key(unsigned key, int down) {
     java_lock();
-    if (queued < EVENTS) queue[queued++] = (Event){ 1, key, down, 0, 0, 0, 0, seconds() };
+    if (queued < EVENTS) queue[queued++] = (Event){ KEY, key, down, 0, 0, 0, 0, seconds(), "" };
+    java_unlock();
+}
+void game_text(const char *s) {
+    java_lock();
+    if (queued < EVENTS) { Event *e = &queue[queued++]; *e = (Event){ .type = LETTERS }; snprintf(e->text, sizeof e->text, "%s", s); }
     java_unlock();
 }
 A(events) {
@@ -227,14 +235,18 @@ A(events) {
     java_lock();
     while (n < queued && p + 48 <= at + size) {
         const Event *e = &queue[n++];
-        if (e->type == 0) {
+        if (e->type == TOUCH) {
             const uint32_t w[] = { 0, e->id, (uint32_t)e->x, (uint32_t)e->y, (uint32_t)e->px, (uint32_t)e->py, 1 };
             for (uint32_t k = 0; k < 7; k++) stu32(p + 4 * k, w[k]);
             stf64(p + 28, e->time);
             stu32(p + 36, (uint32_t)e->phase); stu32(p + 40, 0xdeadbeef); stu32(p + 44, 0xdeadbeef);
             p += 48;
+        } else if (e->type == LETTERS) {                         /* then 0: as they are, not a word that may still change */
+            const uint32_t len = (uint32_t)strlen(e->text);
+            stu32(p, LETTERS); stu32(p + 8, len); memcpy(PTR(void, p + 12), e->text, len);
+            p += 12 + ((len + 3) & ~3u);
         } else {
-            stu32(p, 1); stu32(p + 4, e->id); stu32(p + 8, (uint32_t)e->phase); stf64(p + 16, e->time); stu32(p + 28, 0xdeadbeef);
+            stu32(p, KEY); stu32(p + 4, e->id); stu32(p + 8, (uint32_t)e->phase); stf64(p + 16, e->time); stu32(p + 28, 0xdeadbeef);
             p += 32;
         }
     }

@@ -101,15 +101,18 @@ static const char *place(char *s, uint32_t n, uint32_t va) {
     snprintf(s, n, "%#x, outside the game", (unsigned)(guest_base + va));
     return s;
 }
-static const GuestFn *translated(uint32_t at) {                  /* whose PowerPC code this is; NULL: the host's */
-    static uint32_t end;                                         /* the calls to the host are linked right after what is translated */
-    const GuestFn *f = 0;
+static uint32_t translated_end(void) {                           /* the calls to the host are linked right after what is translated */
+    static uint32_t end;
     if (!end) {
         uint32_t last = 0, calls = guest_import_count ? (uint32_t)(uintptr_t)guest_imports[0].stub : 0;
         for (uint32_t i = 0; i < guest_fn_count; i++) if ((uint32_t)(uintptr_t)guest_fns[i].fn > last) last = (uint32_t)(uintptr_t)guest_fns[i].fn;
         end = calls > last ? calls : ~0u;
     }
-    if (at >= end) return 0;
+    return end;
+}
+static const GuestFn *translated(uint32_t at) {                  /* whose PowerPC code this is; NULL: the host's */
+    const GuestFn *f = 0;
+    if (at >= translated_end()) return 0;
     for (uint32_t i = 0; i < guest_fn_count; i++) {
         uint32_t a = (uint32_t)(uintptr_t)guest_fns[i].fn;
         if (a <= at && at - a < 1u << 20 && (!f || a > (uint32_t)(uintptr_t)f->fn)) f = &guest_fns[i];
@@ -151,6 +154,63 @@ void guest_asked(uint32_t block, int most) {
         int t0 = text(s[0], sizeof s[0], e->x[0]), t1 = text(s[1], sizeof s[1], e->x[1]);
         if (e->k < guest_import_count) host_sayf("  %s %s(%x, %x, %x)%s%s%s%s", k ? "before that" : "last call", guest_imports[e->k].name, (unsigned)e->x[0], (unsigned)e->x[1], (unsigned)e->x[2], t0 ? "  " : "", t0 ? s[0] : "", t1 ? "  " : "", t1 ? s[1] : "");
     }
+}
+/* Where the time goes: somebody looks many times a second at the threads that could go on, and notes what each was at; now and
+ * then another thread sums it up. Each has its own half of the notes. */
+#define NOTES 4096
+#define HOST (1u << 31)
+static struct Note { uint32_t at, who, asked; } notes[2][NOTES];
+static volatile uint32_t noted[2], noting;
+void guest_note(uint32_t pc, uint32_t block, uint32_t who) {
+    const Asked *a = PTR(Asked, block + ASKED_AT);
+    const uint32_t h = noting, n = noted[h];
+    if (n == NOTES) return;
+    notes[h][n] = (struct Note){ pc, who, a->k ? a[1 + a->k % 15].k : HOST - 1 };
+    noted[h] = n + 1;
+}
+static int by_place(const void *a, const void *b) {
+    const struct Note *x = a, *y = b;
+    return x->at != y->at ? (x->at < y->at ? -1 : 1) : x->who < y->who ? -1 : x->who > y->who;
+}
+static void places(struct Note *v, uint32_t n) {                 /* from addresses to functions, with one look at each function */
+    static uint32_t from[NOTES];                                 /* the function, plus one, that begins right before this note */
+    memset(from, 0, sizeof from);
+    qsort(v, n, sizeof *v, by_place);
+#define BEGINS(f) ((uint32_t)(uintptr_t)guest_fns[(f) - 1].fn)
+    for (uint32_t f = 1; f <= guest_fn_count; f++) {
+        uint32_t k = 0, to = n;
+        while (k < to) { const uint32_t m = (k + to) / 2; if (v[m].at < BEGINS(f)) k = m + 1; else to = m; }
+        if (k < n && (!from[k] || BEGINS(f) > BEGINS(from[k]))) from[k] = f;
+    }
+    for (uint32_t k = 0, f = 0; k < n; k++) {
+        if (from[k]) f = from[k];
+        const int game = f && v[k].at < translated_end() && v[k].at - BEGINS(f) < 1u << 20;
+        v[k].at = game ? f - 1 : HOST | v[k].asked;              /* in the console's code or this program's: what the game asked for */
+    }
+    qsort(v, n, sizeof *v, by_place);
+}
+void guest_noted(uint32_t looks, int most) {                     /* each as a part of the times that somebody looked */
+    const uint32_t h = noting, n = noted[h];
+    struct Note *v = notes[h];
+    char s[1600], p[120];
+    int used = snprintf(s, sizeof s, "of %u looks at the threads:", (unsigned)looks);
+    noting = !h;
+    if (n && looks) places(v, n);
+    for (int k = 0; k < most && looks; k++) {
+        uint32_t best = 0, which = 0;
+        for (uint32_t a = 0, b; a < n; a = b) {
+            for (b = a; b < n && !by_place(&v[a], &v[b]); b++) { }
+            if (v[a].asked != ~0u && b - a > best) { best = b - a; which = a; }
+        }
+        if (!best || used + 160 > (int)sizeof s) break;
+        const uint32_t f = v[which].at;
+        if (!(f & HOST)) place(p, sizeof p, guest_fns[f].va);
+        used += snprintf(s + used, sizeof s - (size_t)used, "%s %u.%u%% %s (%u)", k ? "," : "", (unsigned)(best * 100 / looks), (unsigned)(best * 1000 / looks % 10),
+            !(f & HOST) ? p : (f & ~HOST) < guest_import_count ? guest_imports[f & ~HOST].name : "?", (unsigned)v[which].who);
+        v[which].asked = ~0u;                                    /* this one is said */
+    }
+    noted[h] = 0;
+    if (n) host_say(s);
 }
 static void __attribute__((noreturn)) halt(void) {
     uint32_t sp = (uint32_t)(uintptr_t)__builtin_frame_address(0);

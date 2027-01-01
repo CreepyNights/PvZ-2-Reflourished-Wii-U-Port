@@ -296,6 +296,14 @@ void threads_report(void (*say)(const char *fmt, ...)) {
         say("waiting at %x (image + %x) while %x; now %x", (unsigned)w->at, (unsigned)(w->at - guest_base), (unsigned)w->value, (unsigned)*WORD(w->at));
 }
 
+void threads_look(void) {
+#ifdef __WIIU__
+    if (!threads || !OSTryLockMutex(&big)) return;               /* before there are any, there is no lock either */
+    for (Thread *t = threads; t; t = t->next) if (t != &first && !t->finished && t->host.os.state == OS_THREAD_STATE_READY) guest_note(t->host.os.context.srr0, t->tls, t->id);
+    OSUnlockMutex(&big);                                         /* one that runs on another core is not READY: what is known of it is old */
+#endif
+}
+
 /* pthread_attr_t: flags 0, stack base 8, stack size 16, guard size 24, policy 32, priority 36 */
 I(attr_init) { memset(P(0), 0, 56); stu64(X(0) + 16, DEFAULT_STACK); stu64(X(0) + 24, 4096); RETI(0); }
 I(attr_setdetachstate) { if (X(1) > 1) { RETI(22); return; } stu32(X(0), (ldu32(X(0)) & ~1u) | X(1)); RETI(0); }

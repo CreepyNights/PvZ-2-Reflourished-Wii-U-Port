@@ -19,6 +19,9 @@ int main(int argc, char **argv) {
     java_lock(); java_unlock();
     game_touch(1, 1, 110, 210); more(3); game_touch(1, 3, 120, 220); more(3);
     game_key(4, 1); game_key(4, 0); more(3);
+    for (int k = 0; k < 5000 && !game_keyboard(); k++) nap();
+    game_text("A"); game_text("\xc3\xb1" "os"); game_key(67, 1); game_key(67, 0); more(3);
+    game_keyboard_closed(); more(3); game_key(66, 1); game_key(66, 0); more(3);
     more(300);                                                   /* long enough for a leak or a lost lock to show */
     game_stop();
     for (int k = 0; k < 5000 && !game_stopped(); k++) nap();

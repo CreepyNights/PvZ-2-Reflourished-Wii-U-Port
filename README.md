@@ -3,9 +3,9 @@
 Recompilador estático de librerías Android ARM64 a Wii U, pensado como base para ejecutar en la
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
-**Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título en una Wii U. Arranca, el mod lo
-modifica y carga sus datos. Los gráficos (OpenGL ES 2 sobre GX2) están hechos y probados en un emulador con un juego de
-mentira, pero falta verlos con el de verdad en la consola. Todavía no se puede jugar.
+**Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
+su menú a unas 48 imágenes por segundo, y llega hasta la pregunta del nombre. El teclado para contestarla está probado
+en un emulador y falta verlo en la consola. Todavía no se ha llegado a un nivel.
 
 ## Por qué hace falta
 
@@ -35,6 +35,12 @@ las funciones de texto, archivos, fechas, compresión e hilos; su resultado qued
 Para el juego, la SD llevará `pvz2/sdcard/Android/obb/com.ea.game.pvz2_rfl/` con el `.obb`. Las partidas
 quedan en `pvz2/sdcard/Android/data/`, y lo que ocurre al arrancar, en `pvz2.txt`. Los shaders del juego se compilan en
 la consola la primera vez y se guardan en `pvz2/shaders.bin`; si lo borras, se vuelven a hacer.
+
+### Controles
+
+La pantalla del GamePad es el dedo, y B es el botón "atrás" de Android. Cuando el juego pide un texto sale un teclado en la
+mitad de abajo: se escribe tocando las letras, o con la cruceta y A. B borra, X cambia a mayúsculas, Y es el espacio y + es OK.
+Tocar fuera de él lo cierra.
 
 ### Compilar el juego entero
 
@@ -114,14 +120,15 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Seguir el arranque en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega: lo último fue la carga de los datos.
-2. Ver los gráficos con el juego de verdad. `pvz2.txt` anota la primera vez que pide cada cosa, los shaders que no se
-   puedan compilar y cuánto tarda cada imagen.
+1. Jugar niveles en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega el juego y qué pide por primera vez. Cada 30
+   segundos anota además la velocidad, la memoria y las funciones en las que pasa más tiempo.
+2. Que cargue antes: la primera imagen tarda más de 30 segundos.
 3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y
    Java (JNI). La red y los procesos dan error.
-5. Teclado y botones del GamePad (el táctil y B ya llegan al juego).
-6. Ver las excepciones de C++ en la consola: funcionan en el emulador. `pvz2.txt` anota cada sitio que lanza una y cuántas van.
+5. Más botones del GamePad para jugar sin tocar la pantalla.
+6. Ver las excepciones de C++ en la consola: funcionan en el emulador, y en el menú el juego no lanza ninguna. `pvz2.txt`
+   anota cada sitio que lanza una y cuántas van.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a
 la misma dirección no lo respeta.

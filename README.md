@@ -4,8 +4,8 @@ Recompilador estático de librerías Android ARM64 a Wii U, pensado como base pa
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
 **Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
-su menú a unas 48 imágenes por segundo, y llega hasta la pregunta del nombre. El teclado para contestarla está probado
-en un emulador y falta verlo en la consola. Todavía no se ha llegado a un nivel.
+su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. Se ha trabado una vez, al usar
+el Tomillo, y aún no se sabe por qué.
 
 ## Por qué hace falta
 
@@ -40,7 +40,7 @@ la consola la primera vez y se guardan en `pvz2/shaders.bin`; si lo borras, se v
 
 La pantalla del GamePad es el dedo, y B es el botón "atrás" de Android. Cuando el juego pide un texto sale un teclado en la
 mitad de abajo: se escribe tocando las letras, o con la cruceta y A. B borra, X cambia a mayúsculas, Y es el espacio y + es OK.
-Tocar fuera de él lo cierra.
+Tocar fuera de él lo cierra. El botón − anota en `pvz2.txt` todo lo que dibuja una imagen: sirve cuando algo se ve mal.
 
 ### Compilar el juego entero
 
@@ -120,7 +120,7 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 
 ## Falta
 
-1. Jugar niveles en la consola. `pvz2.txt`, en la SD, dice hasta dónde llega el juego y qué pide por primera vez. Cada 30
+1. Jugar niveles sin que se trabe. `pvz2.txt`, en la SD, dice hasta dónde llega el juego y qué pide por primera vez. Cada 30
    segundos anota además la velocidad, la memoria y las funciones en las que pasa más tiempo.
 2. Que cargue antes: la primera imagen tarda más de 30 segundos.
 3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).

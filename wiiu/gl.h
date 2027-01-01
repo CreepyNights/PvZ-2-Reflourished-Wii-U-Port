@@ -15,6 +15,7 @@ int gl_start(void);                                              /* 0: it cannot
 void gl_over(const uint32_t *pixels, unsigned changed);          /* 0xrrggbbaa; a bit for each band that is new; 0: there is none (any more) */
 int gl_text(const char (*rows)[GL_COLUMNS + 1], int n);          /* text on both screens, until the game shows its first picture, and again after a crash; 0: not now */
 void gl_away(void);                                              /* the HOME menu wants the screens: the game waits at its next call */
+void gl_inspect(void);                                           /* writes in the log all that the next frame draws */
 void gl_back(void);                                              /* they are back */
 void gl_leave(void);                                             /* for good: the game goes on without drawing */
 /* On others */

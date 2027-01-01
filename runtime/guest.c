@@ -205,8 +205,8 @@ void guest_noted(uint32_t looks, int most) {                     /* each as a pa
         if (!best || used + 160 > (int)sizeof s) break;
         const uint32_t f = v[which].at;
         if (!(f & HOST)) place(p, sizeof p, guest_fns[f].va);
-        used += snprintf(s + used, sizeof s - (size_t)used, "%s %u.%u%% %s (%u)", k ? "," : "", (unsigned)(best * 100 / looks), (unsigned)(best * 1000 / looks % 10),
-            !(f & HOST) ? p : (f & ~HOST) < guest_import_count ? guest_imports[f & ~HOST].name : "?", (unsigned)v[which].who);
+        used += snprintf(s + used, sizeof s - (size_t)used, "%s %u.%u%% %s%s (%u)", k ? "," : "", (unsigned)(best * 100 / looks), (unsigned)(best * 1000 / looks % 10),
+            !(f & HOST) ? p : (f & ~HOST) < guest_import_count ? guest_imports[f & ~HOST].name : "?", v[which].who & NOTE_WAITS ? " WAITING" : "", (unsigned)(v[which].who & ~NOTE_WAITS));
         v[which].asked = ~0u;                                    /* this one is said */
     }
     noted[h] = 0;

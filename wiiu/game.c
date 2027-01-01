@@ -211,7 +211,8 @@ static void input(void) {
         unsigned held = ours && down ? KEYS_TOUCH : 0;
         for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;
         typing(held, x, y);
-    } else if (pressed & VPAD_BUTTON_B) { game_key(BACK, 1); back = 1; }
+    } else if (pressed & VPAD_BUTTON_MINUS) { say("somebody pressed -"); gl_inspect(); }
+    else if (pressed & VPAD_BUTTON_B) { game_key(BACK, 1); back = 1; }
     if (back && !(s.hold & VPAD_BUTTON_B)) { game_key(BACK, 0); back = 0; }
 }
 
@@ -243,6 +244,7 @@ int main(void) {
     OSTime since = OSGetTime();
     unsigned before = 0, next = 0;
     int told = 0;
+    static const int after[10] = { 4, 8, 15, 25, 40, 60, 90, 120, 180, 300 };   /* seconds; loading the first time is always long */
     while (WHBProcIsRunning()) {
         threads_look(); looks++;
         input();
@@ -252,10 +254,10 @@ int main(void) {
         if (f != before) {
             if (!before || f >= next) { say("%u frames made", f); state_of_things(); next = f * 4; }
             before = f; since = OSGetTime(); told = 0;
-        } else if (ok && !over && ms > 30000 * (told + 1) && told < 10) {
-            say("no new frame for %d seconds", 30 * ++told);
+        } else if (ok && !over && told < 10 && ms > 1000 * (before > 1 ? after[told] : 30 * (told + 1))) {
+            say("no new frame for %d seconds", ms / 1000);
             state_of_things();
-            if (told == 1 || told == 4 || told == 10) threads_report(say);
+            if (++told <= 4 || told == 10) threads_report(say);   /* more than once: what repeats itself is what it is stuck in */
         }
         OSSleepTicks(OSMillisecondsToTicks(16));
     }

@@ -28,8 +28,11 @@ static const char texture_v[] = "uniform mat4 u_matrix; attribute vec4 a_positio
     order_p[] = COMMON "varying vec3 z_last; /* read before */ varying vec2 v_uv; // and v_uv is the second here\nvoid main() { gl_FragColor = vec4(z_last.xy, v_uv.x * z_last.z * 4.0, 1.0); }",
     list_v[] = "#define MANY 3\nuniform vec4 u_moves[MANY]; attribute vec4 a_position; attribute vec2 a_uv; varying vec2 v_two[2]; void main() { gl_Position = a_position + u_moves[int(a_uv.x + 0.5)]; v_two[0] = a_uv; v_two[1] = a_uv.yx; }",
     list_p[] = COMMON "uniform vec4 u_colors[4]; varying vec2 v_two[2]; void main() { gl_FragColor = u_colors[1] * v_two[0].x * 0.5 + u_colors[3] * (1.0 - v_two[1].y * 0.5) + u_colors[2] * v_two[1].x; }",
+    flash_p[] = COMMON "struct Out { vec4 Color; }; struct In { vec4 Color; vec2 Texture0; }; uniform vec4 Params; uniform sampler2D Tex0; uniform sampler2D Tex1; varying vec2 v_uv; Out ps_main(in In i); "
+        "Out ps_main(in In i) { vec4 color; Out o; color = (texture2D(Tex0, i.Texture0) * i.Color); color.w = texture2D(Tex1, i.Texture0).w; o.Color.w = color.w; o.Color.xyz = mix(color.xyz, Params.xyz, vec3(Params.w)); o.Color.xyz *= o.Color.w; return o; } "
+        "void main() { Out r; In i; i.Color = vec4(1.0); i.Texture0 = vec2(v_uv); r = ps_main(i); gl_FragData[0] = vec4(r.Color); }",
     hole_p[] = COMMON "uniform sampler2D u_image; varying vec2 v_uv; void main() { vec4 sample = texture2D(u_image, v_uv); if (sample.a < 0.5) discard; gl_FragColor = vec4(sample.rgb, 1.0); }";
-static struct { u32 texture, color, two, order, list, hole; int matrix, tint, moves, colors; } p;
+static struct { u32 texture, color, two, order, list, hole, flash; int matrix, tint, moves, colors, params; } p;
 static u32 t_rgba, t_rgb, t_rgb1, t_565, t_4444, t_5551, t_alpha, t_light, t_light_alpha, t_etc, t_etc_odd, t_etc2, t_etc_alpha, t_changing, t_target, t_photo, fbo;
 static const float same[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, white[4] = { 1, 1, 1, 1 };
 int scene_bad;                                                   /* what did not answer as it should */
@@ -91,9 +94,10 @@ static u8 *rgba(int w, int h) {
     return room;
 }
 void scene_start(void) {
-    p.texture = program(texture_v, texture_p); p.color = program(color_v, color_p); p.two = program(two_v, two_p); p.order = program(order_v, order_p); p.list = program(list_v, list_p); p.hole = program(two_v, hole_p);
+    p.texture = program(texture_v, texture_p); p.color = program(color_v, color_p); p.two = program(two_v, two_p); p.order = program(order_v, order_p); p.list = program(list_v, list_p); p.hole = program(two_v, hole_p); p.flash = program(two_v, flash_p);
     p.matrix = glGetUniformLocation(p.texture, "u_matrix"); p.tint = glGetUniformLocation(p.texture, "u_color"); p.moves = glGetUniformLocation(p.list, "u_moves"); p.colors = glGetUniformLocation(p.list, "u_colors[0]");
     if (p.matrix < 0 || p.tint < 0 || p.moves < 0 || p.colors < 0 || p.matrix == p.tint || glGetUniformLocation(p.texture, "u_nothing") != -1) scene_bad |= 4;
+    glUseProgram(p.flash); glUniform1i(glGetUniformLocation(p.flash, "Tex0"), 0); glUniform1i(glGetUniformLocation(p.flash, "Tex1"), 1); p.params = glGetUniformLocation(p.flash, "Params");
     glUseProgram(p.two); glUniform1i(glGetUniformLocation(p.two, "u_rgb"), 1); glUniform1i(glGetUniformLocation(p.two, "u_alpha"), 2);
     u16 *w = (u16 *)room;
     t_rgba = texture(NEAREST, CLAMP); glTexImage2D(TEX, 0, RGBA, 16, 16, 0, RGBA, BYTES, rgba(16, 16));
@@ -263,7 +267,12 @@ static void square(int n) {
     }
     case 34: { static const float deep[16] = { 1, 0, 0, 0, 0, 1, 0, .6f, 0, 0, 1, 0, 0, 0, 0, 1.4f }; use_texture(t_rgba, deep, white); rectangle(-.9f, -.7f, .9f, .9f, 1, 1); break; }
     case 35: glActiveTexture(0x84c1); glBindTexture(TEX, t_etc); glActiveTexture(0x84c2); glBindTexture(TEX, t_etc_alpha); glActiveTexture(0x84c0); glUseProgram(p.two); glEnable(BLENDING); glBlendFunc(SA, ISA); rectangle(-.9f, -.9f, .9f, .9f, 1, 1); glDisable(BLENDING); break;
-    case 36: glUseProgram(p.hole); glBindTexture(TEX, t_rgba); rectangle(-.9f, -.9f, .9f, .9f, 1, 1); break;
+    case 36: {                                                   /* and the game's shader for what flashes */
+        static const float params[4] = { 1, .5f, 0, .4f };
+        glUseProgram(p.hole); glBindTexture(TEX, t_rgba); rectangle(-.9f, -.9f, 0, .9f, 1, 1);
+        glActiveTexture(0x84c1); glBindTexture(TEX, t_alpha); glActiveTexture(0x84c0); glBindTexture(TEX, t_rgb); glUseProgram(p.flash); glUniform4fv(p.params, 1, params); rectangle(.1f, -.9f, .9f, .9f, 1, 1);
+        break;
+    }
     case 37: {                                                   /* from the fourth corner on */
         C l[9];
         for (int k = 0; k < 9; k++) l[k] = (C){ (k % 3 == 1 ? .5f : k % 3 == 2 ? .25f : 0) + .45f * (float)(k / 3) - .9f, k % 3 == 2 ? .7f : -.7f, { (u8)(k * 30), (u8)(255 - k * 30), k / 3 == 1 ? 255 : 0, 255 } };

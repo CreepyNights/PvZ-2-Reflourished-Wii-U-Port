@@ -286,7 +286,7 @@ void threads_report(void (*say)(const char *fmt, ...)) {
         const OSThread *o = t == &first ? 0 : &t->host.os;
         say("thread %u: fn %x finished %d; os state %d suspended %d pc %x lr %x", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished,
             o ? (int)o->state : -1, o ? (int)o->suspendCounter : 0, o ? (unsigned)o->context.srr0 : 0, o ? (unsigned)o->context.lr : 0);
-        if (o && !t->finished && host_readable(o->context.gpr[1], 8)) guest_where(o->context.srr0, o->context.gpr[1], 8);
+        if (o && !t->finished && host_readable(o->context.gpr[1], 8)) guest_where(o->context.srr0, o->context.gpr[1], 20);
 #else
         say("thread %u: fn %x finished %d", (unsigned)t->id, (unsigned)(t->fn ? t->fn - guest_base : 0), t->finished);
 #endif
@@ -299,7 +299,10 @@ void threads_report(void (*say)(const char *fmt, ...)) {
 void threads_look(void) {
 #ifdef __WIIU__
     if (!threads || !OSTryLockMutex(&big)) return;               /* before there are any, there is no lock either */
-    for (Thread *t = threads; t; t = t->next) if (t != &first && !t->finished && t->host.os.state == OS_THREAD_STATE_READY) guest_note(t->host.os.context.srr0, t->tls, t->id);
+    for (Thread *t = threads; t; t = t->next) if (t != &first && !t->finished) {
+        if (t->host.os.state == OS_THREAD_STATE_READY) guest_note(t->host.os.context.srr0, t->tls, t->id);
+        else if (t->host.os.state == OS_THREAD_STATE_WAITING && t->fn == threads_fixed) guest_note(0, t->tls, t->id | NOTE_WAITS);   /* and what the one that draws waits for */
+    }
     OSUnlockMutex(&big);                                         /* one that runs on another core is not READY: what is known of it is old */
 #endif
 }

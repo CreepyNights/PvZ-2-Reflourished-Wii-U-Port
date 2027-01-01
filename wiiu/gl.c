@@ -27,6 +27,7 @@
 #include <gx2/texture.h>
 #include <gx2/utils.h>
 #include <malloc.h>
+#include <stdarg.h>
 
 #define WIDTH 1280                                               /* of the game's picture; the console stretches it to the television */
 #define HEIGHT 720
@@ -759,10 +760,67 @@ static const GX2FetchShader *feed(Program *p, uint32_t first, uint32_t count) {
 }
 
 static uint32_t given_textures[16];                              /* by their "changed" */
+/* ---- one whole frame in the log, when somebody asks for it */
+static char *notes;
+static uint32_t notes_used, notes_draws;
+static volatile int notes_wanted;
+#define NOTES (96u << 10)
+static void note(const char *fmt, ...) {
+    va_list v;
+    if (notes_used + 1 >= NOTES) return;
+    va_start(v, fmt);
+    const int n = vsnprintf(notes + notes_used, NOTES - notes_used, fmt, v);
+    va_end(v);
+    notes_used = n < 0 ? notes_used : notes_used + (uint32_t)n < NOTES ? notes_used + (uint32_t)n : NOTES - 1;
+}
+static void note_where(const char *what) {
+    const Tex *x = frame ? get(frame->texture, TEXTURE) : 0;
+    note("%u %s on ", (unsigned)++notes_draws, what);
+    if (frame) note("texture %u (%ux%u)", (unsigned)frame->texture, x ? (unsigned)x->t.surface.width : 0, x ? (unsigned)x->t.surface.height : 0); else note("the screen");
+    note(", view %d %d %d %d", view.x, view.y, view.w, view.h);
+    if (cutting) note(", cut %d %d %d %d", cut.x, cut.y, cut.w, cut.h);
+    if (mask != 15) note(", mask %x", (unsigned)mask);
+}
+static void note_draw(uint32_t mode, uint32_t first, uint32_t count) {
+    note_where("draw");
+    if (blending) note(", blend %x %x", (unsigned)blend_from, (unsigned)blend_to);
+    if (testing) note(", depth %x %u", (unsigned)deeper, (unsigned)writing);
+    if (culling) note(", cull %x %x", (unsigned)hidden, (unsigned)front);
+    note(", mode %u of %u", (unsigned)mode, (unsigned)count);
+    if (!using || !using->pair) { note(", NO PROGRAM\n"); return; }
+    for (uint32_t k = 0; k < using->pair->p.samplerVarCount; k++) {
+        const Tex *x = bound[using->units[k]];
+        uint32_t n = 1;
+        while (n < things_n && !(things[n].kind == TEXTURE && things[n].p == x)) n++;
+        if (!x || !x->t.surface.image) note(", NO TEXTURE"); else note(", texture %u %ux%u kind %d%s", (unsigned)n, (unsigned)x->t.surface.width, (unsigned)x->t.surface.height, x->kind, x->filled || x->c ? "" : " EMPTY");
+    }
+    const __typeof__(arrays[0]) *a = &arrays[0], *b = &arrays[1];   /* in this game: where, and the color */
+    if (a->on && a->bytes >= 8 && (a->format & 31) >= GX2_ATTRIB_TYPE_32_32_FLOAT && count) {
+        float low[2] = { 1e9f, 1e9f }, high[2] = { -1e9f, -1e9f };
+        for (uint32_t i = first; i < first + count; i++) for (uint32_t k = 0; k < 2; k++) {
+            const float v = ldf32(a->at + i * a->stride + 4 * k);
+            if (v < low[k]) low[k] = v;
+            if (v > high[k]) high[k] = v;
+        }
+        note(", from %d %d to %d %d", (int)low[0], (int)low[1], (int)high[0], (int)high[1]);
+    }
+    if (b->on && b->bytes == 4) note(", color %08x", (unsigned)__builtin_bswap32(ldu32(b->at + first * b->stride)));
+    note("\n");
+}
+void gl_inspect(void) { if (!notes_wanted) notes_wanted = 1; }
+static void notes_turn(void) {                                   /* between two frames */
+    if (notes_wanted == 2) { host_sayf("gl: all of one frame, %u draws:", (unsigned)notes_draws); host_say(notes); notes_wanted = 0; }
+    else if (notes_wanted == 1 && (notes || (notes = malloc(NOTES)))) { notes_used = notes_draws = 0; notes[0] = 0; notes_wanted = 2; }
+}
+
+static int stale = 1;                                            /* the screen still has the picture of the frame before */
+static void start_screen(void);
 static void draw(uint32_t mode, uint32_t first, uint32_t count) {
     static const GX2PrimitiveMode modes[] = { GX2_PRIMITIVE_MODE_POINTS, GX2_PRIMITIVE_MODE_LINES, GX2_PRIMITIVE_MODE_LINE_LOOP, GX2_PRIMITIVE_MODE_LINE_STRIP, GX2_PRIMITIVE_MODE_TRIANGLES, GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, GX2_PRIMITIVE_MODE_TRIANGLE_FAN };
     Program *p = using;
+    if (notes_wanted == 2) note_draw(mode, first, count);
     if (!p || !p->pair || !count || mode > 6 || !where()) return;
+    if (stale && target == &screen) { start_screen(); where(); }
     const GX2FetchShader *f = feed(p, first, count);
     if (!f) return;
     apply();
@@ -834,8 +892,19 @@ static void paste(const Own *o, Tex *x, const float corners[16]) {   /* a textur
     x->used = now;
     cover(o, &screen, 15, 0, corners);
 }
+/* Android does not promise that a frame finds the one before on the screen. Here it always would, and it would be seen
+ * wherever the game draws nothing, or something transparent: it starts black, as soon as the game draws on it. */
+static void start_screen(void) {
+    static const float black[4] = { 0, 0, 0, 1 }, corners[16] = { -1, -1, 1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1 };
+    stale = 0;
+    GX2SetScissor(0, 0, WIDTH, HEIGHT);
+    GX2SetPixelUniformReg(0, 4, black);
+    cover(&wipe, &screen, 15, 1, corners);
+}
 I(clear) {                                                       /* as a rectangle it respects the scissor and the masks */
+    if (notes_wanted == 2) { note_where("clear"); note(", what %x, color %d %d %d %d\n", U(0), (int)(255 * wipe_color[0]), (int)(255 * wipe_color[1]), (int)(255 * wipe_color[2]), (int)(255 * wipe_color[3])); }
     if (enter() && where()) {
+        if (stale && target == &screen) { start_screen(); where(); }
         const uint32_t colors = X(0) & 0x4000 ? mask : 0;
         const int depths = X(0) & 0x100 && writing && target == &screen;
         const float z = 2 * wipe_depth - 1, corners[16] = { -1, -1, z, 1, 1, -1, z, 1, -1, 1, z, 1, 1, 1, z, 1 };
@@ -1007,7 +1076,7 @@ static void overlay(void) {
     }
 }
 void gl_show(void) {
-    if (enter()) { shown = 1; overlay(); present(); leave(); return; }
+    if (enter()) { shown = 1; overlay(); present(); stale = 1; leave(); notes_turn(); return; }
     leave();
     OSSleepTicks(OSMillisecondsToTicks(16));
 }

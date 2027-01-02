@@ -5,12 +5,15 @@ The trial starts on a real console; install it before the game.
   title.py test     --otp H:/wiiu/backups/otp.bin      a small trial, with nothing of the game
   title.py out/pvz2 --otp H:/wiiu/backups/otp.bin      the game that build.py made
 
+Its icon is that of your APK, and the picture of the start, the game's own, from its .obb. They are looked for here, and in the
+folder pvz2 of the SD card that otp.bin is in; --apk and --obb say where they are, if they are somewhere else.
+
 otp.bin is a copy of the keys of your own console (Aroma leaves one in the SD card). It is only read here: no key is
 shown, kept or sent. The result goes to the folder install/ of the SD card, for an installer like WUP Installer GX2.
 Packs with NUSPacker (https://github.com/Maschell/nuspacker, GPLv3), which needs Java and is downloaded the first time."""
 import argparse, glob, hashlib, os, shutil, struct, subprocess, sys, tempfile, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import build
+import art, build
 JAR = "https://raw.githubusercontent.com/Maschell/nuspacker/91ae790dfcc5636fad2b0e1a2330c4f16cbd3228/NUSPacker.jar"
 JAR_SHA256 = "58f9fb745d5ff5df96d79a665393fe4c35fedfddc4bc82828c857059aa052553"
 CODE = 0x0A000000                                                    # 160 MiB for code, of the 224 the console can give
@@ -73,6 +76,35 @@ def picture(w, h, depth, back):
     return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, depth, 8 if depth == 32 else 0) + b"".join(rows) + bytes(8) + b"TRUEVISION-XFILE.\0"
 
 
+def places(otp):
+    """where the files of the game may be: here, and the SD card"""
+    at, up = [os.getcwd(), build.ROOT, os.path.join(build.ROOT, "out")], os.path.dirname(os.path.abspath(otp))
+    while up not in at:
+        at.append(up); up = os.path.dirname(up)
+    return at
+
+
+def taken(what, given, found, use):
+    """a picture of the game, or None"""
+    for path in [given] if given else found:
+        try:
+            r = use(path)
+            print(f"{what}: from {path}", flush=True)
+            return r
+        except Exception as e:                                       # another APK, a copy that is not whole...
+            if given:
+                sys.exit(f"{path} cannot be used: {e}")
+    print(f"{what}: a drawing of ours, because the game's was not found", flush=True)
+
+
+def pictures(a):
+    """the icon, 128 x 128, and the start, 1280 x 720, as rows of red, green and blue"""
+    at = places(a.otp)
+    some = lambda *tails: [f for d in at for t in tails for f in sorted(glob.glob(os.path.join(glob.escape(d), t)))]
+    return (taken("icon", a.apk, some("*.apk"), lambda f: art.sized(art.icon(f), 128, 128)),
+            taken("picture of the start", a.obb, some("*.obb", "pvz2/sdcard/Android/obb/*/*.obb"), lambda f: art.sized(art.start(f), 1280, 720)))
+
+
 def java():
     names = [shutil.which("java"), f"{os.environ.get('JAVA_HOME', '')}/bin/java{build.EXE}"]
     for root in ("C:/Program Files", "C:/Program Files (x86)"):
@@ -118,6 +150,7 @@ def trial(folder):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("what", help='"test", or the folder given to build.py'); p.add_argument("--otp", required=True)
+    p.add_argument("--apk", help="the game's .apk, for the icon"); p.add_argument("--obb", help="the game's .obb, for the picture of the start")
     a = p.parse_args()
     test = a.what == "test"
     try:
@@ -135,6 +168,7 @@ def main():
         rpx = f"{a.what}/pvz2-reflourished.rpx"
         if not os.path.isfile(rpx):
             sys.exit(f"{rpx} is not there. First: build.py {a.what}")
+    icon, start = (None, None) if test else pictures(a)
     out = os.path.join(os.path.dirname(os.path.abspath(rpx)), "install", "pvz2-test" if test else "pvz2")
     if os.path.isdir(out):
         for n in os.listdir(out):                                    # an earlier package of ours
@@ -150,10 +184,14 @@ def main():
         shutil.copyfile(rpx, os.path.join(src, "code", prog))
         i = int(tid, 16)
         files = {"code/app.xml": app_xml(i), "code/cos.xml": cos_xml(prog), "meta/meta.xml": meta_xml(i, name), "content/readme.txt": "The game reads its files from the SD card.\n",
-                 "meta/iconTex.tga": picture(128, 128, 32, colour), "meta/bootLogoTex.tga": picture(170, 42, 32, colour),
-                 "meta/bootTvTex.tga": picture(1280, 720, 24, colour), "meta/bootDrcTex.tga": picture(854, 480, 24, colour),
+                 "meta/iconTex.tga": art.tga(icon, 32) if icon else picture(128, 128, 32, colour), "meta/bootLogoTex.tga": picture(170, 42, 32, colour),
+                 "meta/bootTvTex.tga": art.tga(start, 24) if start else picture(1280, 720, 24, colour),
+                 "meta/bootDrcTex.tga": art.tga(art.sized(start, 854, 480), 24) if start else picture(854, 480, 24, colour),
                  "meta/bootMovie.h264": open(f"{build.ROOT}/wiiu/bootMovie.h264", "rb").read(),
                  "meta/bootSound.btsnd": struct.pack(">II", 2, 0) + bytes(48000 * 4 * 2)}              # two seconds of silence
+        if start:                                                    # the same again, for the program to go on with it while the game loads
+            files["content/start.rgb"] = b"".join(start)
+            files["meta/bootLogoTex.tga"] = art.tga([bytes(3 * 170)] * 42, 32, 0)
         for n, data in files.items():
             with open(os.path.join(src, n), "wb") as f:
                 f.write(data.encode() if isinstance(data, str) else data)

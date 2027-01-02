@@ -14,6 +14,9 @@ int gl_start(void);                                              /* 0: it cannot
 #define GL_LINE 1296
 void gl_over(const uint32_t *pixels, unsigned changed);          /* 0xrrggbbaa; a bit for each band that is new; 0: there is none (any more) */
 int gl_text(const char (*rows)[GL_COLUMNS + 1], int n);          /* text on both screens, until the game shows its first picture, and again after a crash; 0: not now */
+/* A picture on both screens until the game shows its first one, with three dots that take turns, so that it is seen that it goes
+ * on. Red, green and blue, 1280 x 720; 0: the one it was given before. 0 comes back when it cannot be, or not any more. */
+int gl_front(const uint8_t *pixels, int step);
 void gl_away(void);                                              /* the HOME menu wants the screens: the game waits at its next call */
 void gl_inspect(void);                                           /* writes in the log all that the next frame draws */
 void gl_back(void);                                              /* they are back */

@@ -1,6 +1,9 @@
 #include "game.h"
+#include "pad.h"
+#include "pvz.h"
 #include <dirent.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -150,9 +153,10 @@ A(orientation) { j->ret = 4; }                                   /* landscape */
 A(device) { TEXT("Wii U"); }
 A(os) { TEXT("14"); }
 A(device_id) { TEXT("wiiu"); }
-A(memory_used) { j->ret = 512u << 20; }
-A(memory_total) { j->ret = 1024u << 20; }
-A(memory_available) { j->ret = 512u << 20; }
+/* only the mod's counter asks for these three, to show them */
+A(memory_used) { j->ret = (uint32_t)mallinfo().uordblks; }
+A(memory_total) { const struct mallinfo m = mallinfo(); j->ret = (uint32_t)m.arena + (uint32_t)m.hblkhd; }
+A(memory_available) { const struct mallinfo m = mallinfo(); j->ret = (uint32_t)m.arena + (uint32_t)m.hblkhd - (uint32_t)m.uordblks; }
 A(blocks) { j->ret = 1u << 20; }                                 /* with blocks of 4 KiB, 4 GiB: enough for the game not to complain */
 A(block_size) { j->ret = 4096; }
 A(version) { j->ret = VERSION; }
@@ -200,31 +204,53 @@ typedef struct { int type; unsigned id; int phase, x, y, px, py; double time; ch
 #define EVENTS 64
 static Event queue[EVENTS];
 static unsigned queued;
-static struct { int x, y; } last[16];
+static struct { int x, y, down; } last[16];
+static unsigned touches;
 static double seconds(void) { return (double)guest_ticks() * 1e-9; }
+static void add_touch(unsigned id, int phase, int x, int y) { queue[queued++] = (Event){ TOUCH, id, phase, x, y, last[id].x, last[id].y, seconds(), "" }; last[id].x = x; last[id].y = y; }
+/* The game counts the fingers that are down, and a count that is wrong leaves it deaf for good: each one goes down once and up once. To
+ * take one back forgets all of them there, so what the others still do is not told; and one goes down only if there is room for its end. */
 void game_touch(unsigned id, int phase, int x, int y) {
     java_lock();
     if (id < 16) {
-        if (!phase) { last[id].x = x; last[id].y = y; }
-        for (unsigned k = queued; phase == 1 && k--;) if (queue[k].type == TOUCH && queue[k].id == id) {   /* moves not taken yet become one */
-            if (queue[k].phase != 1) break;
-            queue[k].x = x; queue[k].y = y; last[id].x = x; last[id].y = y;
-            java_unlock();
-            return;
+        unsigned others = 0;
+        if (!phase && id == 1) {                                 /* the user's: those of the pad go away first */
+            others = last[2].down || last[3].down;
+            SET(touches, touches + 1);
         }
-        if (queued < EVENTS) queue[queued++] = (Event){ TOUCH, id, phase, x, y, last[id].x, last[id].y, seconds(), "" };
-        last[id].x = x; last[id].y = y;
+        if (others || (phase == 4 && last[id].down)) {
+            const unsigned k = phase == 4 ? id : last[2].down ? 2 : 3;
+            if (queued < EVENTS) add_touch(k, 4, last[k].x, last[k].y);
+            for (unsigned n = 0; n < 16; n++) last[n].down = 0;
+        }
+        if (!phase) {
+            if (!last[id].down && queued + 8 < EVENTS) {
+                last[id].x = x; last[id].y = y; last[id].down = 1;
+                add_touch(id, 0, x, y);
+            }
+        } else if (last[id].down) {
+            const int up = phase == 3;
+            for (unsigned k = queued; !up && k--;) if (queue[k].type == TOUCH && queue[k].id == id) {   /* moves not taken yet become one */
+                if (queue[k].phase != 1) break;
+                queue[k].x = x; queue[k].y = y; last[id].x = x; last[id].y = y;
+                java_unlock();
+                return;
+            }
+            if (up ? queued < EVENTS : queued + 8 < EVENTS) add_touch(id, up ? 3 : 1, x, y);
+            if (up) last[id].down = 0;
+        }
     }
     java_unlock();
 }
+unsigned game_touches(void) { return GET(touches); }
 void game_key(unsigned key, int down) {
     java_lock();
-    if (queued < EVENTS) queue[queued++] = (Event){ KEY, key, down, 0, 0, 0, 0, seconds(), "" };
+    if (queued + 8 < EVENTS) queue[queued++] = (Event){ KEY, key, down, 0, 0, 0, 0, seconds(), "" };
     java_unlock();
 }
 void game_text(const char *s) {
     java_lock();
-    if (queued < EVENTS) { Event *e = &queue[queued++]; *e = (Event){ .type = LETTERS }; snprintf(e->text, sizeof e->text, "%s", s); }
+    if (queued + 8 < EVENTS) { Event *e = &queue[queued++]; *e = (Event){ .type = LETTERS }; snprintf(e->text, sizeof e->text, "%s", s); }
     java_unlock();
 }
 A(events) {
@@ -454,6 +480,8 @@ static void drawing(Ctx *c) {                                    /* what GLSurfa
     while (!GET(stopping)) {
         jni_run(c, VIEW, "PumpMessageQueue", is.view, 0, 0, 0);
         deliver(c);
+        mods_frame(c);
+        pad_frame(c);
         if (!jni_run(c, VIEW, "Native_onDrawFrame", is.view, 0, 0, 0)) { SAY("the game has no Native_onDrawFrame"); break; }
         if (host.show) host.show();
         uint32_t n = GET(frames) + 1;
@@ -538,6 +566,7 @@ int game_start(const GameHost *h) {
     /* the mod comes last: it changes a game that has already registered its functions */
     if (!library(c, "libc++_shared.so") || !library(c, "libNimble.so") || !library(c, "libPVZ2.so") || !library(c, "libRFLib.so")) return 0;
     watch_text();
+    mods_start();
     step(c, EA "bridge/NimbleCppApplicationLifeCycle", "onApplicationLaunch", 0, 1, (uint64_t[]){ 0 }, 0);
     uint64_t seven[7] = { ADDR(is.view), ADDR(is.http), ADDR(is.cloud), ADDR(is.connect), ADDR(is.achievements), ADDR(is.leaderboard), ADDR(is.notification) };
     uint32_t init = jni_native(APP, "Native_GameAppInitialize");

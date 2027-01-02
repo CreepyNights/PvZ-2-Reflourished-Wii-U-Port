@@ -4,6 +4,7 @@
 #include "gl.h"
 #include "font.h"
 #include "gl_common.h"
+#include "pad.h"
 #include "shader_text.h"
 #include "texels.h"
 #include <cafeglsl/CafeGLSLCompiler.h>
@@ -885,7 +886,7 @@ I(draw) { SEE_DRAW if (enter()) draw(X(0), X(1), X(2)); leave(); }
 
 /* ---- rectangles of this program's own, which cover everything they may */
 typedef struct { Pair *pair; GX2FetchShader fetch; } Own;
-static Own wipe, sheet, photo;                                   /* one color; the text; a picture as it is */
+static Own wipe, sheet, photo, rim;                              /* one color; the text; a picture as it is; a frame with round corners, which lets what is behind be seen */
 static int own(Own *o, const char *vertex, const char *pixel) {  /* its only array has four numbers per corner */
     if (!(o->pair = compile(vertex, pixel))) return 0;
     const GX2AttribStream s = { o->pair->v.attribVars[0].location, 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32, GX2_ATTRIB_INDEX_PER_VERTEX, 0, MAP(X, Y, Z, W), GX2_ENDIAN_SWAP_8_IN_32 };
@@ -903,7 +904,8 @@ static void cover(const Own *o, const GX2ColorBuffer *b, uint32_t colors, int de
     memcpy(to, corners, 16 * sizeof *corners);
     DCFlushRange(to, 16 * sizeof *corners);
     channels(colors);
-    GX2SetColorControl(GX2_LOGIC_OP_COPY, 0, FALSE, TRUE);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, o == &rim, FALSE, TRUE);
+    if (o == &rim) GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
     GX2SetDepthOnlyControl(depths, depths, GX2_COMPARE_FUNC_ALWAYS);
     GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
     GX2SetViewport(0, 0, (float)b->surface.width, (float)b->surface.height, 0, 1);
@@ -913,18 +915,34 @@ static void cover(const Own *o, const GX2ColorBuffer *b, uint32_t colors, int de
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
     dirty |= ALL; given = 0;
 }
-static void paste(const Own *o, Tex *x, const float corners[16]) {   /* a texture over the screen's picture, when the game has finished it */
+static void onto_screen(void) {                                  /* what follows is added to the screen's picture, which the game has finished */
+    finished_with(target_texture);
+    target = 0; target_texture = 0;                              /* the game's is put back when it draws again */
+    GX2SetColorBuffer(&screen, GX2_RENDER_TARGET_0);
+    GX2SetScissor(0, 0, WIDTH, HEIGHT);
+}
+static void paste(const Own *o, Tex *x, const float corners[16]) {   /* a texture */
     const uint32_t to = o->pair->p.samplerVars[0].location;
     if (!x->t.surface.image) return;
     if (x->again) sampler(x);
-    finished_with(target_texture);
-    target = 0; target_texture = 0;                              /* the game's is put back when it draws again */
+    onto_screen();
     given_textures[to & 15] = 0;
-    GX2SetColorBuffer(&screen, GX2_RENDER_TARGET_0);
-    GX2SetScissor(0, 0, WIDTH, HEIGHT);
     GX2SetPixelTexture(&x->t, to); GX2SetPixelSampler(&x->s, to);
     x->used = now;
     cover(o, &screen, 15, 0, corners);
+}
+static void frames(const PadMark *m, unsigned n) {
+    for (onto_screen(); n--; m++) {
+        const float w = m->w / 2, h = m->h / 2, x = m->x + w, y = m->y + h, ex = w + m->line + 3, ey = h + m->line + 3, least = w < h ? w : h;
+        float corners[16], c[12] = { [4] = w, h, m->round < least ? m->round : least, m->line };   /* its colour, its size and the colour inside */
+        for (int k = 0; k < 4; k++) {
+            const float a = k & 1 ? ex : -ex, b = k & 2 ? -ey : ey;
+            corners[4 * k] = (x + a) / (WIDTH / 2) - 1; corners[4 * k + 1] = 1 - (y + b) / (HEIGHT / 2); corners[4 * k + 2] = a; corners[4 * k + 3] = b;
+            c[k] = (float)(m->colour >> (24 - 8 * k) & 255) / 255; c[8 + k] = (float)(m->inside >> (24 - 8 * k) & 255) / 255;
+        }
+        GX2SetPixelUniformReg(rim.pair->p.uniformVars[0].offset, 12, c);
+        cover(&rim, &screen, 15, 0, corners);
+    }
 }
 /* Android does not promise that a frame finds the one before on the screen. Here it always would, and it would be seen
  * wherever the game draws nothing, or something transparent: it starts black, as soon as the game draws on it. */
@@ -1052,7 +1070,7 @@ int gl_start(void) {
     host_sayf("gl: television mode %d, %u and %u KiB for the screens", (int)mode, (unsigned)tv_size >> 10, (unsigned)pad_size >> 10);
     return 1;
 }
-static Tex text, band[GL_BANDS];
+static Tex text, first, band[GL_BANDS];                          /* first: the picture of the start */
 static const uint32_t *volatile over;                            /* the picture in bands; the main thread's */
 static volatile uint8_t over_new[GL_BANDS];
 static uint8_t *paper;                                           /* its pixels */
@@ -1066,9 +1084,18 @@ int gl_ready(void) {
         && own(&sheet, "attribute vec4 p; varying vec2 t; void main() { gl_Position = vec4(p.xy, 0.0, 1.0); t = p.zw; }",
                "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = mix(vec4(0.05, 0.12, 0.08, 1.0), vec4(0.9), texture2D(s, t).r); }")
         && own(&photo, "attribute vec4 p; varying vec2 t; void main() { gl_Position = vec4(p.xy, 0.0, 1.0); t = p.zw; }",
-               "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = texture2D(s, t); }");
+               "precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = texture2D(s, t); }")
+        && own(&rim, "attribute vec4 p; varying vec2 t; void main() { gl_Position = vec4(p.xy, 0.0, 1.0); t = p.zw; }",   /* how far each point is from the line; the line has a dark edge, and is seen on any colour */
+               "precision highp float; varying vec2 t; uniform vec4 c[3]; void main() {"
+               " vec2 q = abs(t) - c[1].xy + vec2(c[1].z);"
+               " float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - c[1].z, e = abs(d) - c[1].w * 0.5, k = 0.55 * c[0].w * (1.0 - clamp(e - 1.0, 0.0, 1.0));"
+               " vec4 r = vec4(c[2].xyz, 1.0) * (c[2].w * clamp(0.5 - d, 0.0, 1.0));"
+               " r = vec4(0.0, 0.0, 0.0, k) + r * (1.0 - k);"
+               " k = c[0].w * (1.0 - clamp(e + 0.5, 0.0, 1.0));"
+               " gl_FragColor = vec4(c[0].xyz, 1.0) * k + r * (1.0 - k); }");
     if (ok) fill(blank, 0, 0, 1, 1, (const uint8_t[]){ 0, 0, 0, 255 });
-    texture_defaults(&text);
+    texture_defaults(&text); texture_defaults(&first);
+    if (ok) reserve(&text, PAPER_W, PAPER_H, LIGHT);             /* there may be no memory when it is needed */
     for (int k = 0; k < GL_BANDS; k++) { texture_defaults(&band[k]); band[k].across = band[k].down = 0x812f; band[k].small = band[k].large = 0x2600; }   /* point by point */
     on = ok && !gone;
     leave();
@@ -1110,6 +1137,10 @@ static void present(void) {                                      /* the end of a
 }
 static void overlay(void) {
     const uint32_t *from = over;
+    PadMark m[8];
+    const unsigned n = pad_marks(m, 8);
+    if (n) frames(m, n);
+    if (notes_wanted == 2) pad_tell(host_sayf);
     for (int k = 0; from && k < GL_BANDS; k++) {
         if (over_new[k]) { over_new[k] = 0; image(&band[k], GL_LINE, GL_BAND, RGBA8, ADDR(from + k * GL_LINE * GL_BAND)); }   /* drawn while it was read: it is new again */
         const float foot = -1 + 2.0f * GL_BAND * (float)(GL_BANDS - 1 - k) / HEIGHT, top = foot + 2.0f * GL_BAND / HEIGHT, end = (float)WIDTH / GL_LINE;
@@ -1117,7 +1148,13 @@ static void overlay(void) {
     }
 }
 void gl_show(void) {
-    if (enter()) { shown = 1; overlay(); present(); stale = 1; leave(); notes_turn(); return; }
+    if (enter()) {
+        if (!shown) { shown = 1; forget(&first); }
+        overlay(); present(); stale = 1;
+        leave();
+        notes_turn();
+        return;
+    }
     leave();
     OSSleepTicks(OSMillisecondsToTicks(16));
 }
@@ -1167,6 +1204,20 @@ int gl_text(const char (*rows)[GL_COLUMNS + 1], int n) {
         present();
     }
     if (!crashed) wanted = 0;
+    return 1;
+}
+int gl_front(const uint8_t *pixels, int step) {
+    if (!on || !have || shown || crashed) return 0;
+    hold();
+    if (pixels) { const uint32_t kept_ = unpack; unpack = 1; image(&first, WIDTH, HEIGHT, RGB8, ADDR(pixels)); unpack = kept_; }
+    if (first.t.surface.image) {
+        PadMark dots[3];
+        for (int k = 0; k < 3; k++) dots[k] = (PadMark){ WIDTH / 2 - 43 + 36 * k, HEIGHT - 76, 14, 14, 7, 2, 0xffffff00 | (k == step % 4 ? 240 : 90), 0xffffff00 | (k == step % 4 ? 240 : 40) };
+        paste(&photo, &first, (const float[16]){ -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0 });
+        frames(dots, 3);
+        present();
+    }
+    wanted = 0;
     return 1;
 }
 void gl_crashed(void) { crashed = 1; }

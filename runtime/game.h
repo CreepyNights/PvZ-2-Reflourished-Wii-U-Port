@@ -16,7 +16,8 @@ int game_start(const GameHost *host);
 unsigned game_frames(void);                                      /* how many have been made */
 void game_stop(void);                                            /* asks the drawing thread to end after its frame */
 int game_stopped(void);
-void game_touch(unsigned finger, int phase, int x, int y);       /* finger from 1; phase 0 down, 1 move, 3 up; pixels */
+void game_touch(unsigned finger, int phase, int x, int y);       /* finger 1, the user's, or 2 and 3, the pad's; phase 0 down, 1 move, 3 up, 4 up without doing anything; pixels */
+unsigned game_touches(void);                                     /* how many times finger 1 has gone down */
 void game_key(unsigned android_key, int down);
 void game_text(const char *utf8);                                /* letters typed, up to 15 bytes; to delete one, key 67 */
 int game_keyboard(void);                                         /* the game wants a keyboard on the screen */

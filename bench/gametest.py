@@ -30,7 +30,7 @@ def main():
         libs.append(f"{W}/{name}")
     print(sh(sys.executable, f"{ROOT}/recomp/recomp.py", "translate", "--strict", ",".join(libs), "-o", f"{W}/game_a64.c").strip())
     P = ["powerpc-linux-gnu-gcc", "-std=gnu11", "-O1", "-ffp-contract=off", "-DNO_ZLIB", f"-I{ROOT}/runtime"]
-    src = [f"{ROOT}/runtime/{n}.c" for n in RUNTIME + ["jni", "game", "gl_none", "sound"]] + [f"{ROOT}/bench/game_main.c", f"{W}/game_a64.c"]
+    src = [f"{ROOT}/runtime/{n}.c" for n in RUNTIME + ["jni", "game", "mods", "pad", "gl_none", "sound"]] + [f"{ROOT}/bench/game_main.c", f"{W}/game_a64.c"]
     obj = [f"{W}/{os.path.basename(s)}.o" for s in src]
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
         list(ex.map(lambda k: sh(*P, *(["-w"] if "a64" in k[0] else ["-Wall", "-Wextra", "-Wno-misleading-indentation"]), "-c", k[0], "-o", k[1]), zip(src, obj)))

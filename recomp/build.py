@@ -8,7 +8,7 @@ It can be stopped and started again: what is already compiled is kept in out/pvz
 import argparse, carry, concurrent.futures as cf, glob, hashlib, io, os, re, subprocess, sys, tarfile, threading, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-RUNTIME = ["guest.c", "imports.c", "libc_text.c", "libc_file.c", "libc_sys.c", "libz.c", "threads.c", "throw.cc", "jni.c", "game.c", "sound.c", "shader_text.c", "texels.c"]
+RUNTIME = ["guest.c", "imports.c", "libc_text.c", "libc_file.c", "libc_sys.c", "libz.c", "threads.c", "throw.cc", "jni.c", "game.c", "mods.c", "pad.c", "sound.c", "shader_text.c", "texels.c"]
 FLAGS = ["-std=gnu11", "-ffp-contract=off", "-fno-tree-vectorize", "-DESPRESSO", "-mcpu=750", "-meabi", "-mhard-float", "-ffixed-cr5", "-fno-crossjumping", "-D__WIIU__", "-D__WUT__"]
 CAFE = "https://github.com/Exzap/CafeGLSL/releases/download/v1.0.0-rc1/cafeglsl-1.0.0-rc1-wiiu-ppc.tar.xz"   # MIT license
 CAFE_SHA256 = "4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc"

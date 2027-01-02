@@ -3,11 +3,9 @@
 Recompilador estático de librerías Android ARM64 a Wii U, pensado como base para ejecutar en la
 consola el juego de **tu propio APK**. No contiene ni descarga archivos del juego.
 
-**Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real ya abre y dibuja
-su menú, se puede escribir el nombre y jugar un nivel, a entre 23 y 41 imágenes por segundo. El mapa de mundos se ve
-bien. Hay sonido. Lo que queda: en el mapa, el juego a veces llena la memoria al
-colocar un texto (hay un freno, que falta ver en la consola, y no se sabe aún la causa); y la velocidad. El botón L guarda los
-últimos diez segundos de sonido en `pvz2.wav`.
+**Estado: en desarrollo.** El juego entero se traduce, se compila y se instala como título. En una Wii U real se juega, con
+sonido y sin cierres en la última partida anotada, de 17 minutos: los niveles van a entre 20 y 30 imágenes por segundo, y el mapa,
+a entre 25 y 45. Se juega tocando la pantalla o con los botones. Lo que queda es sobre todo la velocidad y las esperas al cargar.
 
 ## Por qué hace falta
 
@@ -40,9 +38,33 @@ la consola la primera vez y se guardan en `pvz2/shaders.bin`; si lo borras, se v
 
 ### Controles
 
-La pantalla del GamePad es el dedo, y B es el botón "atrás" de Android. Cuando el juego pide un texto sale un teclado en la
-mitad de abajo: se escribe tocando las letras, o con la cruceta y A. B borra, X cambia a mayúsculas, Y es el espacio y + es OK.
-Tocar fuera de él lo cierra. El botón − anota en `pvz2.txt` todo lo que dibuja una imagen: sirve cuando algo se ve mal.
+Se puede tocar la pantalla del GamePad o usar sus botones, y cambiar de una cosa a la otra en cualquier momento: el recuadro
+que dice qué está elegido se va al tocar, y vuelve al mover la palanca. También sirven el mando Pro y el clásico.
+
+| | En un nivel | En los menús y los mapas |
+|---|---|---|
+| Palanca izquierda o cruceta | mueve el cuadro por el tablero | va de un botón, un nivel o un mundo a otro |
+| A | pone la planta, o usa lo que esté elegido | pulsa |
+| B | suelta lo que está elegido | atrás, o cierra |
+| L y R | cambian de paquete de semillas | pasan de página |
+| X | la pala | |
+| Y | el alimento para plantas | |
+| ZL o ZR | recogen todos los soles | |
+| + | pausa | empieza el nivel, al elegir las plantas |
+| − | más rápido | |
+| Palanca derecha | un puntero, para lo que el cuadro no alcance | un puntero |
+
+Los soles y las monedas que caen cerca del cuadro se recogen solos.
+
+Cuando el juego pide un texto sale un teclado en la mitad de abajo: se escribe tocando las letras, o con la palanca y A. B
+borra, X cambia a mayúsculas, Y es el espacio y + es OK. Tocar fuera de él lo cierra.
+
+Mientras carga se ve la portada del juego; con − salen en su lugar las líneas de `pvz2.txt`, que también salen si algo va mal.
+Pulsar las dos palancas a la vez anota en `pvz2.txt` todo lo que dibuja una imagen y guarda los últimos diez segundos de sonido
+en `pvz2.wav`: sirve cuando algo se ve o se oye mal.
+
+En los ajustes del juego, "Enable Performance Overlay" muestra un contador: arriba, las imágenes por segundo; debajo, la memoria
+en uso y toda la que hay para el juego.
 
 ### Compilar el juego entero
 
@@ -62,6 +84,10 @@ la copia de las claves de tu consola que Aroma deja en la SD (no la compartas). 
     python recomp/title.py out/pvz2 --otp H:/wiiu/backups/otp.bin
 
 La prueba arranca en una Wii U real con sus 90 MiB de código, y deja 848 MiB de memoria.
+
+El icono es el de tu APK, y la imagen que se ve mientras carga, la portada de tu `.obb`: `title.py` los busca en la carpeta donde
+estás y en la SD donde está `otp.bin`, y dice de dónde los ha tomado. Con `--apk` y `--obb` se le indica otro sitio. Si no los
+encuentra, pone un dibujo propio.
 
 La compilación se puede parar con Ctrl+C: la misma orden sigue donde estaba. Con `--jobs 2` deja el PC más libre. El
 resultado contiene código del juego: es para tu consola, no para compartir.
@@ -133,8 +159,7 @@ código que no lo respete (ensamblador a mano, fragmentos `OUTLINED_FUNCTION_*`)
 3. Las instrucciones poco comunes que `recomp.py apk` siga marcando como `missing`: quedan las de cifrado (AES y SHA).
 4. Importaciones: están texto, números, fechas, memoria, archivos, zlib, hilos, `setjmp`, sonido (OpenSL ES sobre AX) y
    Java (JNI). La red y los procesos dan error.
-5. Más botones del GamePad para jugar sin tocar la pantalla.
-6. Ver las excepciones de C++ en la consola: funcionan en el emulador, y en el menú el juego no lanza ninguna. `pvz2.txt`
+5. Ver las excepciones de C++ en la consola: funcionan en el emulador, y en el menú el juego no lanza ninguna. `pvz2.txt`
    anota cada sitio que lanza una y cuántas van.
 
 Límite conocido: los atómicos de 64 bits usan un candado, porque la CPU es de 32; una escritura normal a

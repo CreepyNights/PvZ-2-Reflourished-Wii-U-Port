@@ -5,6 +5,7 @@
 #include "heap.h"
 #include "host.h"
 #include "keyboard.h"
+#include "pad.h"
 #include "sound.h"
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
@@ -16,6 +17,9 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <malloc.h>
+#include <math.h>
+#include <padscore/kpad.h>
+#include <padscore/wpad.h>
 #include <proc_ui/procui.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -62,8 +66,28 @@ static void say(const char *fmt, ...) {
     va_end(v);
     line(s);
 }
-static void screen(void) {                                       /* only the main thread draws them */
+/* ---- what is seen until the game draws: a picture, which title.py took from the game's own files. The lines are for when
+ * something goes wrong, for when there is no picture, and for who presses - */
+static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
+static int front, reading;
+static void look_for_front(void) {
+    enum { SIZE = 1280 * 720 * 3 };
+    FILE *f = fopen("fs:/vol/content/start.rgb", "rb");
+    uint8_t *p = f ? memalign(64, SIZE) : 0;
+    front = p && fread(p, 1, SIZE, f) == SIZE;
+    if (f) fclose(f);
+    if (!front) { free(p); return; }
+    for (int k = 0; k < 2000 && !gl_front(p, 0); k++) OSSleepTicks(OSMillisecondsToTicks(5));
+    free(p);
+}
+static void screen(void) {                                       /* only the main thread draws */
     static char rows[GL_ROWS][GL_COLUMNS + 1];
+    if (front && !over && !reading) {
+        static OSTime next;
+        static int step;
+        if (OSGetTime() >= next && gl_front(0, step)) { step++; next = OSGetTime() + OSMillisecondsToTicks(350); drawn = ~0u; }
+        return;
+    }
     if (drawn == written) return;
     OSLockMutex(&m);
     const unsigned n = written < GL_ROWS ? written : GL_ROWS, all = written;
@@ -93,7 +117,6 @@ static void state_of_things(void) {
 static struct { const char *what; int asking; unsigned core; uint32_t pc, lr, sp, at, r[32]; } crash;
 static OSThread reporter;
 static uint8_t reporter_stack[64 << 10] __attribute__((aligned(16)));
-static volatile int over;                                        /* nothing else is told, so that the reason stays on the screen */
 /* The menu of HOME may not come any more, if what broke is needed for it: the button is looked at here too */
 static void wait_home(void) {
     for (int k = 0, pressed = 0;; k++) {
@@ -185,7 +208,7 @@ static uint32_t back(void *p) { (void)p; gl_back(); drawn = ~0u; return 0; }
 static OSThread teller;
 static uint8_t teller_stack[64 << 10] __attribute__((aligned(16)));
 static volatile uint32_t looks;
-static volatile int listen;                                      /* somebody pressed L: what was heard goes to pvz2.wav */
+static volatile int listen;                                      /* somebody asked for it: what was heard goes to pvz2.wav */
 static void write_sound(void) {
     static uint8_t head[64] __attribute__((aligned(64)));
     const int16_t *from;
@@ -245,10 +268,43 @@ static int starting(int n, void *p) {
     return 0;
 }
 
-/* ---- the GamePad. What begins on the keyboard, when there is one, is not for the game */
+/* ---- the controllers: the GamePad, whose screen is the finger, and the Pro and Classic ones */
+typedef struct { unsigned held; float x[4]; } Hands;             /* the sticks: left and right, across and up */
+enum { STICKS = 1 << 20 };                                       /* both sticks are pressed, which is not for the game */
+static void joined(Hands *h, const Hands *o) {                   /* all of them play */
+    h->held |= o->held;
+    for (int k = 0; k < 4; k++) if (fabsf(o->x[k]) > fabsf(h->x[k])) h->x[k] = o->x[k];
+}
+static const struct { uint32_t gamepad, pro; unsigned is; } buttons[] = {   /* those of the Classic have the same numbers */
+    { VPAD_BUTTON_A, WPAD_PRO_BUTTON_A, PAD_A }, { VPAD_BUTTON_B, WPAD_PRO_BUTTON_B, PAD_B }, { VPAD_BUTTON_X, WPAD_PRO_BUTTON_X, PAD_X }, { VPAD_BUTTON_Y, WPAD_PRO_BUTTON_Y, PAD_Y },
+    { VPAD_BUTTON_L, WPAD_PRO_BUTTON_L, PAD_L }, { VPAD_BUTTON_R, WPAD_PRO_BUTTON_R, PAD_R }, { VPAD_BUTTON_ZL, WPAD_PRO_BUTTON_ZL, PAD_ZL }, { VPAD_BUTTON_ZR, WPAD_PRO_BUTTON_ZR, PAD_ZR },
+    { VPAD_BUTTON_PLUS, WPAD_PRO_BUTTON_PLUS, PAD_PLUS }, { VPAD_BUTTON_MINUS, WPAD_PRO_BUTTON_MINUS, PAD_MINUS }, { VPAD_BUTTON_UP, WPAD_PRO_BUTTON_UP, PAD_UP }, { VPAD_BUTTON_DOWN, WPAD_PRO_BUTTON_DOWN, PAD_DOWN },
+    { VPAD_BUTTON_LEFT, WPAD_PRO_BUTTON_LEFT, PAD_LEFT }, { VPAD_BUTTON_RIGHT, WPAD_PRO_BUTTON_RIGHT, PAD_RIGHT },
+};
+static void others(Hands *h) {
+    static struct { Hands h; int since, kind; } last[4];         /* between two of its messages a controller is as it was */
+    for (int n = 0; n < 4; n++) {
+        KPADStatus s;
+        KPADError e = KPAD_ERROR_OK;
+        if (KPADReadEx((KPADChan)n, &s, 1, &e) && e == KPAD_ERROR_OK) {
+            const int pro = s.extensionType == WPAD_EXT_PRO_CONTROLLER, classic = s.extensionType == WPAD_EXT_CLASSIC || s.extensionType == WPAD_EXT_MPLUS_CLASSIC;
+            const uint32_t held = pro ? s.pro.hold : classic ? s.classic.hold : 0;
+            const KPADVec2D l = pro ? s.pro.leftStick : s.classic.leftStick, r = pro ? s.pro.rightStick : s.classic.rightStick;
+            last[n].h = (Hands){ 0 }; last[n].since = 0;
+            if (pro || classic) last[n].h = (Hands){ 0, { l.x, l.y, r.x, r.y } };
+            for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (held & buttons[k].pro) last[n].h.held |= buttons[k].is;
+            if (pro && (held & (WPAD_PRO_BUTTON_STICK_L | WPAD_PRO_BUTTON_STICK_R)) == (WPAD_PRO_BUTTON_STICK_L | WPAD_PRO_BUTTON_STICK_R)) last[n].h.held |= STICKS;
+            if (last[n].kind != pro + 2 * classic) { last[n].kind = pro + 2 * classic; if (last[n].kind) say("controller %d is a %s", n + 1, pro ? "Pro" : "Classic"); }
+        } else if (++last[n].since > 15) last[n].h.held = 0, memset(last[n].h.x, 0, sizeof last[n].h.x);
+        joined(h, &last[n].h);
+    }
+}
+
+/* ---- what they do. What begins on the keyboard, when there is one, is not for the game */
 _Static_assert(KEYS_ROWS == GL_BANDS && KEYS_ROW == GL_BAND && KEYS_W == GL_LINE, "the keyboard is drawn in bands");
-enum { BACK = 4, ENTER = 66, BACKSPACE = 67 };                   /* Android's keys */
+enum { ENTER = 66, BACKSPACE = 67 };                             /* Android's keys */
 static int keyboard, asked;                                      /* it is on the screen; how many times in a row the game wanted it there */
+static int keys_finger, keys_x, keys_y;
 static void press(unsigned key) { game_key(key, 1); game_key(key, 0); }
 static void keyboard_off(const char *why) {
     say("the keyboard is closed: %s", why);
@@ -262,24 +318,18 @@ static void typing(unsigned held, int x, int y) {
     else if (s) { game_keyboard_closed(); press(ENTER); keyboard_off("it is done"); return; }
     gl_over(keys_pixels[0], keys_changed());
 }
-static void input(void) {
-    static const struct { uint32_t button; unsigned key; } buttons[] = {
-        { VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT, KEYS_LEFT }, { VPAD_BUTTON_RIGHT | VPAD_STICK_L_EMULATION_RIGHT, KEYS_RIGHT }, { VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP, KEYS_UP },
-        { VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN, KEYS_DOWN }, { VPAD_BUTTON_A, KEYS_PRESS }, { VPAD_BUTTON_B, KEYS_ERASE }, { VPAD_BUTTON_Y, KEYS_SPACE }, { VPAD_BUTTON_X, KEYS_SHIFT }, { VPAD_BUTTON_PLUS, KEYS_DONE },
+static unsigned keys_of(const Hands *h) {
+    static const struct { unsigned is, key; } keys[] = {
+        { PAD_LEFT, KEYS_LEFT }, { PAD_RIGHT, KEYS_RIGHT }, { PAD_UP, KEYS_UP }, { PAD_DOWN, KEYS_DOWN }, { PAD_A, KEYS_PRESS }, { PAD_B, KEYS_ERASE }, { PAD_Y, KEYS_SPACE }, { PAD_X, KEYS_SHIFT }, { PAD_PLUS, KEYS_DONE },
     };
-    static int down, x, y, ours, touches, back;                  /* ours: the touch began on the keyboard */
-    static uint32_t before;
-    VPADStatus s;
-    VPADReadError e;
-    if (VPADRead(VPAD_CHAN_0, &s, 1, &e) <= 0 || e != VPAD_READ_SUCCESS) return;
-    VPADTouchData t;
-    VPADGetTPCalibratedPoint(VPAD_CHAN_0, &t, &s.tpNormal);      /* to 1280 x 720 */
-    const int now = t.touched && !(t.validity & 3), begins = now && !down, was_x = x, was_y = y;
-    if (now) { x = t.x; y = t.y; }
-
-    asked = game_keyboard() ? asked + 1 : 0;
-    if (keyboard && !asked) keyboard_off("the game does not need it");
-    if (!keyboard && asked >= 3) { keys_open(); keyboard = 1; }   /* when it starts, the game asks for it and changes its mind at once */
+    unsigned r = (h->x[0] < -.5f ? KEYS_LEFT : h->x[0] > .5f ? KEYS_RIGHT : 0) | (h->x[1] < -.5f ? KEYS_DOWN : h->x[1] > .5f ? KEYS_UP : 0);
+    for (unsigned k = 0; k < sizeof keys / sizeof *keys; k++) if (h->held & keys[k].is) r |= keys[k].key;
+    return r;
+}
+static void touched(const VPADTouchData *t) {
+    static int down, x, y, ours, touches;                        /* ours: it began on the keyboard */
+    const int now = t && t->touched && !(t->validity & 3), some = t && t->touched, begins = now && !down, was_x = x, was_y = y;
+    if (now) { x = t->x; y = t->y; }
     if (begins) {
         if (!touches++) say("the first touch: %d, %d", x, y);
         ours = keyboard && y >= KEYS_TOP;
@@ -287,20 +337,38 @@ static void input(void) {
     }
     if (!ours) {
         if (begins || (now && (x != was_x || y != was_y))) game_touch(1, !begins, x, y);
-        if (down && !t.touched) game_touch(1, 3, x, y);
+        if (down && !some) game_touch(1, 3, x, y);
     }
-    down = t.touched ? down || now : 0;
+    down = some ? down || now : 0;
+    keys_finger = ours && down; keys_x = x; keys_y = y;
+}
+static void input(void) {
+    static VPADStatus s;                                         /* as it was, when nothing new has arrived */
+    static Hands was;
+    static unsigned ignored;                                     /* what the keyboard was closed with is still held */
+    VPADReadError e = VPAD_READ_SUCCESS;
+    VPADTouchData t;
+    if (VPADRead(VPAD_CHAN_0, &s, 1, &e) <= 0 && e != VPAD_READ_NO_SAMPLES) memset(&s, 0, sizeof s);   /* it is off, or far away: others may be playing */
+    VPADGetTPCalibratedPoint(VPAD_CHAN_0, &t, &s.tpNormal);      /* to 1280 x 720 */
+    Hands h = { 0, { s.leftStick.x, s.leftStick.y, s.rightStick.x, s.rightStick.y } };
+    for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].gamepad) h.held |= buttons[k].is;
+    if ((s.hold & (VPAD_BUTTON_STICK_L | VPAD_BUTTON_STICK_R)) == (VPAD_BUTTON_STICK_L | VPAD_BUTTON_STICK_R)) h.held |= STICKS;
+    others(&h);
 
-    const uint32_t pressed = s.hold & ~before;
-    before = s.hold;
-    if (pressed & VPAD_BUTTON_L) listen = 1;
-    if (keyboard) {
-        unsigned held = ours && down ? KEYS_TOUCH : 0;
-        for (unsigned k = 0; k < sizeof buttons / sizeof *buttons; k++) if (s.hold & buttons[k].button) held |= buttons[k].key;
-        typing(held, x, y);
-    } else if (pressed & VPAD_BUTTON_MINUS) { say("somebody pressed -"); gl_inspect(); }
-    else if (pressed & VPAD_BUTTON_B) { game_key(BACK, 1); back = 1; }
-    if (back && !(s.hold & VPAD_BUTTON_B)) { game_key(BACK, 0); back = 0; }
+    asked = game_keyboard() ? asked + 1 : 0;
+    if (keyboard && !asked) keyboard_off("the game does not need it");
+    if (!keyboard && asked >= 3) { keys_open(); keyboard = 1; }   /* when it starts, the game asks for it and changes its mind at once */
+    touched(&t);
+
+    const unsigned pressed = h.held & ~was.held;
+    was = h;
+    if (pressed & STICKS) { say("somebody pressed both sticks"); listen = 1; gl_inspect(); }
+    if (pressed & PAD_MINUS && !game_frames()) { reading = !reading; drawn = ~0u; }
+    if (keyboard) { ignored = ~0u; typing(keys_of(&h) | (keys_finger ? KEYS_TOUCH : 0), keys_x, keys_y); pad_set(0, 0, 0, 0, 0); }
+    else {
+        ignored &= h.held;
+        pad_set(h.held & ~ignored & ~STICKS, h.x[0], h.x[1], h.x[2], h.x[3]);
+    }
 }
 
 /* Do interruptions spoil the carry (see recomp/carry.py) or what takes its place, cr5? For the log */
@@ -336,6 +404,8 @@ int main(void) {
     if (!screens) say("there are no graphics");
     ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, away, NULL, 100);
     ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, back, NULL, 100);
+    WPADEnableURCC(TRUE);                                        /* the Pro Controller */
+    KPADInit();
     carries("before the sound");
     sound_start();
     carries("with the sound");
@@ -345,6 +415,7 @@ int main(void) {
     int ok = stack && OSCreateThread(&th, (OSThreadEntryPointFn)starting, 0, screens ? (char *)&th : NULL, (uint8_t *)stack + size, size, 16, OS_THREAD_ATTRIB_AFFINITY_CPU1);
     if (ok) OSResumeThread(&th);
     if (ok && OSCreateThread(&teller, (OSThreadEntryPointFn)telling, 0, NULL, teller_stack + sizeof teller_stack, sizeof teller_stack, 24, OS_THREAD_ATTRIB_AFFINITY_ANY)) OSResumeThread(&teller);
+    if (ok && screens) look_for_front();
     OSTime since = OSGetTime();
     unsigned before = 0, next = 0;
     int told = 0;
@@ -352,6 +423,7 @@ int main(void) {
     while (WHBProcIsRunning()) {
         threads_look(); looks++;
         if (!over) input();
+        if (state == 2 || told > 5) reading = 1;
         screen();
         unsigned f = game_frames();
         int ms = (int)OSTicksToMilliseconds(OSGetTime() - since);

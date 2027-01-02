@@ -50,9 +50,9 @@ césped de cada mundo), y abre el minijuego sin esperar a una animación que tam
 |---|---|---|
 | Palanca izquierda o cruceta | mueve el cuadro por el tablero | va de un botón, un nivel o un mundo a otro |
 | A | pone la planta, o usa lo que esté elegido | pulsa |
-| B | suelta lo que está elegido | atrás, o cierra |
+| B | la pala | atrás, o cierra |
 | L y R | cambian de paquete de semillas | pasan de página |
-| X | la pala | |
+| X | suelta lo que está elegido | |
 | Y | el alimento para plantas | |
 | ZL o ZR | recogen todos los soles | |
 | + | pausa | empieza el nivel, al elegir las plantas |

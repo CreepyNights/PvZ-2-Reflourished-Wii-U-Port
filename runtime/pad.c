@@ -606,8 +606,8 @@ static void level(Ctx *c, int woke) {
     const float x = pointer.on ? pointer.x : mid_x(&square), y = pointer.on ? pointer.y : mid_y(&square);
     const uint32_t over = pointer.on ? bar_at(x, y) : 0;
 
-    if (in.down & (PAD_X | PAD_Y)) { const int t = in.down & PAD_X ? SHOVEL : FOOD; drop(x, y); dropped = 1; play.tool = play.tool == t ? 0 : t; play.failed = play.waits = play.soon = 0; }
-    if (in.down & PAD_B) { drop(x, y); dropped = 1; play.tool = play.waits = play.soon = 0; play.none = 1; }
+    if (in.down & (PAD_B | PAD_Y)) { const int t = in.down & PAD_B ? SHOVEL : FOOD; drop(x, y); dropped = 1; play.tool = play.tool == t ? 0 : t; play.failed = play.waits = play.soon = 0; }
+    if (in.down & PAD_X) { drop(x, y); dropped = 1; play.tool = play.waits = play.soon = 0; play.none = 1; }
     if (in.down & PAD_A && !woke && over) for (unsigned j = 0; j < n; j++) if (p[j].o == over && (j != k || play.none || play.tool)) {   /* a packet, with the pointer */
         drop(x, y); dropped = 1; in.down &= ~PAD_A;
         k = play.index = j; play.packet = over; play.none = play.tool = play.failed = play.waits = play.soon = 0;

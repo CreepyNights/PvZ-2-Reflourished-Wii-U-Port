@@ -40,6 +40,11 @@ la consola la primera vez y se guardan en `pvz2/shaders.bin`; si lo borras, se v
 
 Se puede tocar la pantalla del GamePad o usar sus botones, y cambiar de una cosa a la otra en cualquier momento: el recuadro
 que dice qué está elegido se va al tocar, y vuelve al mover la palanca. También sirven el mando Pro y el clásico.
+En los minijuegos de juntar tres (Beghouled), mantén A sobre una planta y pulsa una dirección para cambiarla de sitio.
+
+La pantalla de los minijuegos y la presentación de los mundos cerrados piden imágenes que los archivos del mod no traen, y salían
+moradas con una X. `runtime/mods.c` pone en su lugar otras que sí están en tu juego (la portada, los botones de los otros menús y el
+césped de cada mundo), y abre el minijuego sin esperar a una animación que tampoco está, por lo que los botones no hacían nada.
 
 | | En un nivel | En los menús y los mapas |
 |---|---|---|
